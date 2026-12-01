@@ -973,12 +973,12 @@ cmsRouter.get(
 cmsRouter.post(
   '/admin/whatsapp/connect',
   admin,
-  wrap(async (_req, res) => {
+  wrap(async (req, res) => {
     if (!config.WHATSAPP_ENABLED) {
       res.status(409).json({ error: { message: 'WhatsApp is not switched on for the server (WHATSAPP_ENABLED=true).', code: 'WHATSAPP_OFF' } })
       return
     }
-    await whatsappConnect()
+    await whatsappConnect({ force: req.body?.force === true })
     res.json({ data: whatsappStatus() })
   })
 )
