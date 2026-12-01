@@ -239,6 +239,61 @@ dashboardRouter.get(
         }
       }
 
+      // Programmes starting in the calendar month, with all-time stats for the date popup.
+      const monthProgrammes = parsed.filter(
+        (r) => r.status === 'published' && (r.data.schedule.startDate ?? '').startsWith(month) && (!programme || r.slug === programme)
+      )
+      const eventStats = new Map(
+        (
+          await query<{
+            key: string; total: number; paid: number; notPaid: number; free: number; revenue: number
+            last24h: number; last7d: number; lastAt: Date | null; topSource: string | null; topCity: string | null
+          }>(
+            `SELECT programme_key AS key,
+                    count(*)::int AS total,
+                    count(*) FILTER (WHERE payment_status = 'paid')::int AS paid,
+                    count(*) FILTER (WHERE payment_status IN ('pending', 'failed'))::int AS "notPaid",
+                    count(*) FILTER (WHERE payment_status = 'not_required')::int AS free,
+                    COALESCE(sum(amount) FILTER (WHERE payment_status = 'paid' AND currency = 'INR'), 0)::float AS revenue,
+                    count(*) FILTER (WHERE created_at >= now() - interval '24 hours')::int AS last24h,
+                    count(*) FILTER (WHERE created_at >= now() - interval '7 days')::int AS last7d,
+                    max(created_at) AS "lastAt",
+                    mode() WITHIN GROUP (ORDER BY COALESCE(NULLIF(trim(utm_source), ''), 'Direct')) AS "topSource",
+                    mode() WITHIN GROUP (ORDER BY initcap(trim(city))) AS "topCity"
+               FROM enrolments WHERE programme_key = ANY($1) GROUP BY programme_key`,
+            [monthProgrammes.map((r) => r.slug)]
+          )
+        ).map((r) => [r.key, r])
+      )
+      const events = monthProgrammes.map((r) => {
+        const pr = r.data.pricing
+        const m = meta.get(r.slug)
+        const st = eventStats.get(r.slug)
+        return {
+          id: r.id,
+          date: r.data.schedule.startDate,
+          slug: r.slug,
+          title: r.data.title,
+          type: r.data.type ?? '',
+          category: r.data.category,
+          hasPage: Boolean(r.data.page?.enabled),
+          // Paid = a price is charged; free and hidden-without-price count as free.
+          kind: pr.model !== 'free' && (pr.amount ?? 0) > 0 ? ('paid' as const) : ('free' as const),
+          price: { amount: pr.amount, currency: pr.currency, compareAt: pr.showCompareAt ? pr.compareAtAmount : null },
+          time: r.data.schedule.time ?? '',
+          duration: r.data.schedule.duration ?? '',
+          mode: r.data.schedule.mode ?? '',
+          language: r.data.schedule.language ?? '',
+          seats: m?.seats ?? null,
+          filled: m?.filled ?? 0,
+          open: m?.open ?? true,
+          reason: m?.reason ?? null,
+          stats: st
+            ? { ...st, lastAt: st.lastAt }
+            : { total: 0, paid: 0, notPaid: 0, free: 0, revenue: 0, last24h: 0, last7d: 0, lastAt: null, topSource: null, topCity: null },
+        }
+      })
+
       const hourly = Array.from({ length: 24 }, (_, h) => hours.find((x) => x.hour === h)?.count ?? 0)
       const email = (kind: string) => {
         const by = (s: string) => emails.filter((x) => x.kind === kind && x.status === s).reduce((a, x) => a + x.count, 0)
@@ -277,9 +332,7 @@ dashboardRouter.get(
             month,
             days: calendarDays,
             // Programme start dates in this month (schedule.startDate is YYYY-MM-DD).
-            events: parsed
-              .filter((r) => r.status === 'published' && (r.data.schedule.startDate ?? '').startsWith(month) && (!programme || r.slug === programme))
-              .map((r) => ({ date: r.data.schedule.startDate, slug: r.slug, title: r.data.title, type: r.data.type ?? '' })),
+            events,
           },
           programmeOptions: parsed.map((r) => ({ slug: r.slug, title: r.data.title, status: r.status })),
         },

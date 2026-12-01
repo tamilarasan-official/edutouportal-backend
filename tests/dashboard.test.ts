@@ -34,6 +34,9 @@ before(async () => {
 after(stopTestServer)
 beforeEach(truncateAll)
 
+/** Current month in IST, YYYY-MM. */
+const thisMonth = () => new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 7)
+
 async function seed(): Promise<TestUser> {
   const admin = await createUser(base, 'admin')
   await admin.client.post('/api/cms/admin/categories', { id: 'courses', title: 'Online Programmes', sortOrder: 10 })
@@ -41,7 +44,13 @@ async function seed(): Promise<TestUser> {
     const r = await admin.client.post('/api/cms/admin/programmes', {
       slug,
       status: 'published',
-      data: { title: slug === 'paid-workshop' ? 'Paid workshop' : 'Free webinar', category: 'courses', schedule: { seats: 20 }, registration: { autoCloseOnSeats: true } },
+      data: {
+        title: slug === 'paid-workshop' ? 'Paid workshop' : 'Free webinar',
+        category: 'courses',
+        pricing: slug === 'paid-workshop' ? { model: 'paid', amount: 99, currency: 'INR' } : { model: 'free' },
+        schedule: { seats: 20, startDate: `${thisMonth()}-${slug === 'paid-workshop' ? '14' : '12'}`, time: '7:00 PM IST' },
+        registration: { autoCloseOnSeats: true },
+      },
     })
     assert.equal(r.status, 201, JSON.stringify(r.body))
   }
@@ -109,6 +118,20 @@ describe('GET /api/cms/admin/dashboard', () => {
     assert.match(d.calendar.month, /^\d{4}-\d{2}$/)
     assert.equal(Array.isArray(d.calendar.days) && Array.isArray(d.calendar.events), true)
     assert.equal(typeof paid.programme.type, 'string')
+  })
+
+  it('marks programme dates on the calendar as free or paid, with their stats', async () => {
+    const admin = await seed()
+    const cal = (await admin.client.get('/api/cms/admin/dashboard?range=7d')).body.data.calendar
+    const byDay = Object.fromEntries(cal.events.map((e: { date: string }) => [e.date.slice(8), e]))
+    assert.equal(byDay['14'].kind, 'paid')
+    assert.equal(byDay['14'].price.amount, 99)
+    assert.equal(byDay['14'].time, '7:00 PM IST')
+    assert.deepEqual([byDay['14'].stats.total, byDay['14'].stats.paid, byDay['14'].stats.revenue], [5, 2, 198])
+    assert.ok(['Chennai', 'Madurai'].includes(byDay['14'].stats.topCity)) // 2 each ("chennai", "Chennai " merge)
+    assert.deepEqual([byDay['14'].seats, byDay['14'].filled, byDay['14'].open], [20, 3, true])
+    assert.equal(byDay['12'].kind, 'free')
+    assert.equal(byDay['12'].stats.free, 2)
   })
 
   it('lists online payments only with payment=online, and filters by payment state', async () => {
