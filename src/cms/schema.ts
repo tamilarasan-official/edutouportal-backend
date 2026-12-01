@@ -160,6 +160,28 @@ export const programmeDataSchema = z.object({
     })
     .default({}),
 
+  /** Taking registrations: manual close plus optional auto-close by seats or date. */
+  registration: z
+    .object({
+      /** Closed by hand. */
+      closed: z.boolean().default(false),
+      /** Shown to visitors while closed. Empty uses the default message. */
+      closedMessage: str(300),
+      /** Close automatically once schedule.seats are taken (also shows "Only X seats left"). */
+      autoCloseOnSeats: z.boolean().default(false),
+      /** Close automatically at closeAt. */
+      autoCloseAtEnabled: z.boolean().default(false),
+      /** ISO date-time, e.g. 2026-12-12T18:00:00+05:30. */
+      closeAt: z
+        .string()
+        .trim()
+        .max(40)
+        .refine((v) => v === '' || !Number.isNaN(Date.parse(v)), 'Must be a valid date and time')
+        .default(''),
+    })
+    .default({})
+    .refine((r) => !r.autoCloseAtEnabled || r.closeAt !== '', { message: 'Choose the closing date and time', path: ['closeAt'] }),
+
   /** Placeholders for the payment gateway, wired up once a provider is chosen. */
   payment: z
     .object({

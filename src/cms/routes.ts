@@ -2,10 +2,11 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { config } from '../config.js'
-import { query, queryOne } from '../db/pool.js'
+import { query, queryOne, transaction } from '../db/pool.js'
 import { requireRole } from '../middleware/auth.js'
 import { mailFrom } from '../notify/mailer.js'
 import { enrolmentDetails, processOutbox, queueEnrolmentEmails, queueTestEmail } from '../notify/outbox.js'
+import { filledSeats, lockProgramme, registrationState, type RegistrationState } from './registration.js'
 import { createOrder, toMinorUnits, verifyPaymentSignature } from '../payments/razorpay.js'
 import { CLARITY_DAYS, CLARITY_REPORTS, ClarityError, clarityReport, type ClarityReport } from '../analytics/clarity.js'
 import { backfill, backfillCount, queueStats, queueWhatsApp } from '../whatsapp/queue.js'
@@ -84,6 +85,25 @@ function shapeProgramme(row: ProgrammeRow) {
   }
 }
 
+/** Programmes with their live registration state (seats taken, closed or open). */
+async function withRegistration<T extends { slug: string; data: ProgrammeData }>(items: T[]): Promise<(T & { registration: RegistrationState })[]> {
+  const filled = await filledSeats(items.map((p) => p.slug))
+  const now = new Date()
+  return items.map((p) => ({ ...p, registration: registrationState(p.data, filled.get(p.slug) ?? 0, now) }))
+}
+
+class RegistrationClosed extends Error {
+  constructor(readonly state: RegistrationState) {
+    super(state.message)
+  }
+}
+
+function sendClosed(res: Response, state: RegistrationState) {
+  res.status(409).json({
+    error: { message: state.message, code: 'REGISTRATION_CLOSED', errors: { programme: state.message } },
+  })
+}
+
 async function loadCategories() {
   const rows = await query<{ id: string; title: string; description: string; sort_order: number }>(
     'SELECT id, title, description, sort_order FROM cms_categories ORDER BY sort_order, title'
@@ -130,7 +150,14 @@ cmsRouter.get(
           ORDER BY sort_order, published_at DESC NULLS LAST`
       ),
     ])
-    const programmes = rows.map(shapeProgramme).map(({ id, slug, sortOrder, data }) => ({ id, slug, sortOrder, data }))
+    const programmes = (await withRegistration(rows.map(shapeProgramme))).map(({ id, slug, sortOrder, data, registration }) => ({
+      id,
+      slug,
+      sortOrder,
+      data,
+      // Public view: whether it is open, the message, and seats left only when auto-close by seats is on.
+      registration: { open: registration.open, message: registration.message, seatsLeft: registration.seatsLeft },
+    }))
     res.setHeader('Cache-Control', 'public, max-age=15')
     res.json({
       data: {
@@ -224,6 +251,7 @@ cmsRouter.post(
     let currency: 'INR' | 'USD' | null = null
     let paymentStatus = 'not_required'
     let collectOnline = false
+    let programmeData: ProgrammeData | null = null
 
     if (r.programme) {
       const row = await queryOne<ProgrammeRow>(
@@ -237,6 +265,12 @@ cmsRouter.post(
         return
       }
       const p = shapeProgramme(row)
+      programmeData = p.data
+      const [early] = await withRegistration([p])
+      if (!early!.registration.open) {
+        sendClosed(res, early!.registration)
+        return
+      }
       programmeId = p.id
       programmeKey = p.slug
       programmeTitle = p.data.title
@@ -272,17 +306,25 @@ cmsRouter.post(
 
     let enrolmentId: string
     try {
-      if (retry) {
-        await query(
-          `UPDATE enrolments
-              SET name = $2, email = $3, whatsapp = $4, profession = $5, city = $6, amount = $7, currency = $8,
-                  payment_status = 'pending', updated_at = now()
-            WHERE id = $1`,
-          [retry.id, r.name, r.email, whatsapp, r.profession, r.city, amount, currency]
-        )
-        enrolmentId = retry.id
-      } else {
-        const row = await queryOne<{ id: string }>(
+      enrolmentId = await transaction(async (db) => {
+        // One enrolment at a time per programme, so the last seat goes to one person.
+        await lockProgramme(db, programmeKey)
+        if (programmeData) {
+          const filled = (await filledSeats([programmeKey], db, retry?.id ?? null)).get(programmeKey) ?? 0
+          const state = registrationState(programmeData, filled)
+          if (!state.open) throw new RegistrationClosed(state)
+        }
+        if (retry) {
+          await db.query(
+            `UPDATE enrolments
+                SET name = $2, email = $3, whatsapp = $4, profession = $5, city = $6, amount = $7, currency = $8,
+                    payment_status = 'pending', updated_at = now()
+              WHERE id = $1`,
+            [retry.id, r.name, r.email, whatsapp, r.profession, r.city, amount, currency]
+          )
+          return retry.id
+        }
+        const inserted = await db.query<{ id: string }>(
           `INSERT INTO enrolments (programme_id, programme_key, programme_title, name, email, whatsapp, profession, city,
                                    utm_source, utm_medium, utm_campaign, amount, currency, payment_status, payment_provider)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
@@ -293,9 +335,13 @@ cmsRouter.post(
             collectOnline ? 'razorpay' : null,
           ]
         )
-        enrolmentId = row!.id
-      }
+        return inserted.rows[0]!.id
+      })
     } catch (err) {
+      if (err instanceof RegistrationClosed) {
+        sendClosed(res, err.state)
+        return
+      }
       const pg = err as { code?: string; constraint?: string }
       if (pg.code === '23505') {
         const errors =
@@ -434,7 +480,7 @@ cmsRouter.get(
   admin,
   wrap(async (_req, res) => {
     const rows = await query<ProgrammeRow>(`SELECT ${PROGRAMME_COLUMNS} FROM cms_programmes ORDER BY sort_order, created_at`)
-    res.json({ data: rows.map(shapeProgramme) })
+    res.json({ data: await withRegistration(rows.map(shapeProgramme)) })
   })
 )
 
@@ -447,7 +493,7 @@ cmsRouter.get(
       res.status(404).json({ error: { message: 'Programme not found', code: 'NOT_FOUND' } })
       return
     }
-    res.json({ data: shapeProgramme(row) })
+    res.json({ data: (await withRegistration([shapeProgramme(row)]))[0] })
   })
 )
 
@@ -515,6 +561,28 @@ cmsRouter.patch(
       return
     }
     res.json({ data: shapeProgramme(row) })
+  })
+)
+
+/** Close or reopen registrations by hand (the list's quick button). Only this one field changes. */
+cmsRouter.patch(
+  '/admin/programmes/:id/registration',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = z.object({ closed: z.boolean() }).safeParse(req.body)
+    if (!parsed.success) return validationError(res, parsed.error)
+    const row = await queryOne<ProgrammeRow>(
+      `UPDATE cms_programmes
+          SET data = jsonb_set(data, '{registration}', COALESCE(data->'registration', '{}'::jsonb) || jsonb_build_object('closed', $2::boolean)),
+              updated_at = now(), updated_by = $3
+        WHERE id::text = $1 RETURNING ${PROGRAMME_COLUMNS}`,
+      [req.params.id ?? '', parsed.data.closed, req.actor!.userId]
+    )
+    if (!row) {
+      res.status(404).json({ error: { message: 'Programme not found', code: 'NOT_FOUND' } })
+      return
+    }
+    res.json({ data: (await withRegistration([shapeProgramme(row)]))[0] })
   })
 )
 
