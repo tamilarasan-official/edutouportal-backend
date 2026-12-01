@@ -2,6 +2,7 @@ import makeWASocket, {
   Browsers,
   BufferJSON,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   initAuthCreds,
   proto,
   type AuthenticationCreds,
@@ -137,13 +138,31 @@ const logger = {
   },
 }
 
-/** Baileys' own default protocol version, used if the online lookup is slow. */
+/**
+ * The WhatsApp Web version to announce. WhatsApp refuses clients announcing an
+ * outdated version (close code 405), so ask web.whatsapp.com for the current
+ * one on every connect; fall back to Baileys' published version, then to the
+ * version bundled with the library.
+ */
 async function protocolVersion(): Promise<[number, number, number] | undefined> {
-  const timeout = new Promise<undefined>((r) => setTimeout(() => r(undefined), 5000).unref())
-  const lookup = fetchLatestBaileysVersion({ timeout: 5000 })
-    .then((v) => v.version as [number, number, number])
-    .catch(() => undefined)
-  return Promise.race([lookup, timeout])
+  const within = <T>(p: Promise<T>) =>
+    Promise.race([p, new Promise<undefined>((r) => setTimeout(() => r(undefined), 6000).unref())])
+  const web = await within(
+    fetchLatestWaWebVersion({ timeout: 5000 })
+      .then((v) => (v.isLatest ? (v.version as [number, number, number]) : undefined))
+      .catch(() => undefined)
+  )
+  if (web) {
+    console.log(`[whatsapp] using WhatsApp Web version ${web.join('.')}`)
+    return web
+  }
+  const published = await within(
+    fetchLatestBaileysVersion({ timeout: 5000 })
+      .then((v) => v.version as [number, number, number])
+      .catch(() => undefined)
+  )
+  if (published) console.warn(`[whatsapp] web.whatsapp.com version lookup failed; using ${published.join('.')}`)
+  return published
 }
 
 function clearTimers() {

@@ -21,6 +21,8 @@ export const CODES = {
   restartRequired: 515,
   multideviceMismatch: 411,
   forbidden: 403,
+  /** WhatsApp refused the connection, typically for an outdated client version. */
+  connectionFailure: 405,
   unavailableService: 503,
 } as const
 
@@ -38,6 +40,17 @@ export function decideOnClose(code: number | undefined, attempt: number): CloseA
       return {
         action: 'stop',
         message: 'WhatsApp refused this session (403). The number may be restricted. Check WhatsApp on the phone, then click Reconnect.',
+      }
+    case CODES.connectionFailure:
+      // Usually an outdated WhatsApp Web version; each attempt looks up the
+      // current one, so retry a few times, then stop rather than loop.
+      if (attempt <= 3) {
+        return { action: 'reconnect', delayMs: 5000 * attempt, message: 'WhatsApp refused the connection (405); retrying with the current WhatsApp Web version.' }
+      }
+      return {
+        action: 'stop',
+        message:
+          'WhatsApp keeps refusing the connection (405). Click Reset & scan again to link the number afresh. If that also fails, the WhatsApp library needs an update.',
       }
     case CODES.connectionReplaced:
       // Another session with the same login took over (a second server

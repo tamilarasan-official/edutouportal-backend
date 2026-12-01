@@ -17,6 +17,13 @@ describe('whatsapp disconnect handling', () => {
     assert.match(d.action === 'stop' ? d.message : '', /Another session/)
   })
 
+  it('retries 405 (outdated version) a few times, then stops with advice', () => {
+    for (const n of [1, 2, 3]) assert.equal(decideOnClose(CODES.connectionFailure, n).action, 'reconnect')
+    const d = decideOnClose(CODES.connectionFailure, 4)
+    assert.equal(d.action, 'stop')
+    assert.match(d.action === 'stop' ? d.message : '', /Reset & scan again/)
+  })
+
   it('stops on 403 so a restricted number is not hammered', () => {
     assert.equal(decideOnClose(CODES.forbidden, 1).action, 'stop')
   })
