@@ -1,0 +1,128 @@
+import { after, before, beforeEach, describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { Client, createUser, startTestServer, stopTestServer, truncateAll, type TestUser } from './helpers.js'
+import { query } from '../src/db/pool.js'
+import { istMidnight, windowFor } from '../src/cms/dashboard.js'
+
+/** Admin dashboard: counts by payment state, periods, programme filter, admin only. */
+
+describe('dashboard periods', () => {
+  it('starts "today" at midnight IST', () => {
+    // 1 Dec 2026, 02:00 IST = 30 Nov 20:30 UTC
+    const now = new Date('2026-11-30T20:30:00Z')
+    assert.equal(istMidnight(now).toISOString(), '2026-11-30T18:30:00.000Z')
+    const w = windowFor('today', now)
+    assert.equal(w.prevStart!.toISOString(), '2026-11-29T18:30:00.000Z')
+    assert.equal(w.prevEnd!.toISOString(), '2026-11-29T20:30:00.000Z')
+    assert.equal(w.bucket, 'hour')
+  })
+
+  it('compares rolling windows with the window before', () => {
+    const now = new Date('2026-12-01T12:00:00Z')
+    const w = windowFor('7d', now)
+    assert.equal(w.since!.toISOString(), '2026-11-24T12:00:00.000Z')
+    assert.equal(w.prevStart!.toISOString(), '2026-11-17T12:00:00.000Z')
+    assert.equal(w.bucket, 'day')
+    assert.equal(windowFor('all', now).since, null)
+  })
+})
+
+let base: string
+before(async () => {
+  base = await startTestServer()
+})
+after(stopTestServer)
+beforeEach(truncateAll)
+
+async function seed(): Promise<TestUser> {
+  const admin = await createUser(base, 'admin')
+  await admin.client.post('/api/cms/admin/categories', { id: 'courses', title: 'Online Programmes', sortOrder: 10 })
+  for (const slug of ['paid-workshop', 'free-webinar']) {
+    const r = await admin.client.post('/api/cms/admin/programmes', {
+      slug,
+      status: 'published',
+      data: { title: slug === 'paid-workshop' ? 'Paid workshop' : 'Free webinar', category: 'courses', schedule: { seats: 20 }, registration: { autoCloseOnSeats: true } },
+    })
+    assert.equal(r.status, 201, JSON.stringify(r.body))
+  }
+  // [programme, payment_status, order?, created hours ago, updated minutes ago, source, city]
+  const rows: [string, string, boolean, number, number, string | null, string][] = [
+    ['paid-workshop', 'paid', true, 1, 50, 'instagram', 'chennai'],
+    ['paid-workshop', 'paid', true, 30, 1800, 'instagram', 'Chennai '],
+    ['paid-workshop', 'pending', true, 0.1, 5, null, 'Madurai'], // in checkout
+    ['paid-workshop', 'pending', true, 3, 180, null, 'Madurai'], // abandoned
+    ['paid-workshop', 'failed', true, 5, 300, 'google', 'Coimbatore'],
+    ['free-webinar', 'not_required', false, 2, 120, null, 'Chennai'],
+    ['free-webinar', 'not_required', false, 24 * 20, 24 * 20 * 60, null, 'Salem'], // 20 days ago
+  ]
+  let n = 0
+  for (const [key, pay, order, hoursAgo, updMin, source, city] of rows) {
+    n++
+    await query(
+      `INSERT INTO enrolments (programme_key, programme_title, name, email, whatsapp, profession, city, utm_source,
+                               amount, currency, payment_status, razorpay_order_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, 'Student', $6, $7, $8, $9, $10, $11,
+               now() - make_interval(secs => $12::float * 3600), now() - make_interval(mins => $13))`,
+      [
+        key,
+        key === 'paid-workshop' ? 'Paid workshop' : 'Free webinar',
+        `Person ${n}`,
+        `p${n}@example.com`,
+        `+9198765${String(43210 + n)}`,
+        city,
+        source,
+        key === 'paid-workshop' ? 99 : null,
+        key === 'paid-workshop' ? 'INR' : null,
+        pay,
+        order ? `order_${n}` : null,
+        hoursAgo,
+        updMin,
+      ]
+    )
+  }
+  return admin
+}
+
+describe('GET /api/cms/admin/dashboard', () => {
+  it('counts registrations by payment state for the period', async () => {
+    const admin = await seed()
+    const r = await admin.client.get('/api/cms/admin/dashboard?range=7d')
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    const d = r.body.data
+    assert.deepEqual(
+      [d.totals.total, d.totals.paid, d.totals.inCheckout, d.totals.unpaid, d.totals.failed, d.totals.free, d.totals.revenue],
+      [6, 2, 1, 1, 1, 1, 198]
+    )
+    // The last 24 hours leave out the 30-hour-old payment.
+    assert.deepEqual([d.last24h.total, d.last24h.paid], [5, 1])
+    assert.equal(d.series.length >= 7, true)
+    assert.equal(d.series.reduce((a: number, b: { total: number }) => a + b.total, 0), 6)
+    assert.equal(d.series.reduce((a: number, b: { paid: number }) => a + b.paid, 0), 2)
+    assert.deepEqual(d.sources[0], { label: 'Direct', count: 3 })
+    assert.deepEqual(d.cities[0], { label: 'Chennai', count: 3 }) // "chennai", "Chennai " and "Chennai" merge
+    const paid = d.programmes.find((p: { key: string }) => p.key === 'paid-workshop')
+    // Seats held: 2 paid + 1 in checkout (abandoned and failed payments free their seat).
+    assert.deepEqual([paid.total, paid.paid, paid.revenue, paid.programme.seats, paid.programme.filled], [5, 2, 198, 20, 3])
+    assert.equal(d.hourly.length, 24)
+    assert.equal(d.recent.length, 6)
+  })
+
+  it('includes older registrations for "all" and filters by programme', async () => {
+    const admin = await seed()
+    const all = (await admin.client.get('/api/cms/admin/dashboard?range=all')).body.data
+    assert.equal(all.totals.total, 7)
+    assert.equal(all.previous, null)
+    const free = (await admin.client.get('/api/cms/admin/dashboard?range=all&programme=free-webinar')).body.data
+    assert.deepEqual([free.totals.total, free.totals.free, free.programmes.length], [2, 2, 1])
+    const today = await admin.client.get('/api/cms/admin/dashboard?range=today')
+    assert.equal(today.status, 200)
+    assert.equal(today.body.data.bucket, 'hour')
+  })
+
+  it('is for admins only', async () => {
+    await seed()
+    assert.equal((await new Client(base).get('/api/cms/admin/dashboard')).status, 401)
+    const student = await createUser(base, 'student')
+    assert.equal((await student.client.get('/api/cms/admin/dashboard')).status, 403)
+  })
+})
