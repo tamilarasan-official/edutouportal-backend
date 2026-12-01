@@ -13,6 +13,7 @@ import makeWASocket, {
 import QRCode from 'qrcode'
 import type { PoolClient } from 'pg'
 import { pool, query, queryOne } from '../db/pool.js'
+import { alerter } from './alerts.js'
 import { decideOnClose } from './disconnect.js'
 import { startSenderLoop, type WhatsAppTransport } from './sender.js'
 
@@ -56,6 +57,8 @@ export const whatsappStatus = () => ({ ...status })
 
 function setState(state: ConnectionState, extra: Partial<typeof status> = {}) {
   Object.assign(status, { state, since: new Date().toISOString() }, extra)
+  // Email the team if WhatsApp stays down (see alerts.ts).
+  alerter.onState(state, { lastError: status.lastError, me: status.me })
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +298,7 @@ export async function logout(): Promise<void> {
     // Already gone; the session is cleared below either way.
   }
   await query('DELETE FROM whatsapp_auth')
+  alerter.expect(false) // unlinked on purpose: no alert
   setState('logged_out', { qrDataUrl: null, me: null, lastError: null })
 }
 
@@ -357,6 +361,7 @@ export async function startWhatsApp(): Promise<void> {
   }
   setState('disconnected', { lastError: null })
   if (await hasSession()) {
+    alerter.expect(true) // a saved session should come back; alert if it doesn't
     connect().catch((err) => setState('disconnected', { lastError: (err as Error).message }))
   }
   startSenderLoop(baileysTransport).catch((err) => console.error('[whatsapp] sender stopped', err))

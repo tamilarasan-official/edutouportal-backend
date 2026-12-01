@@ -132,6 +132,13 @@ export async function queueEnrolmentEmails(
   return queued
 }
 
+/** Queue an alert for the team (not tied to an enrolment) and start sending it. */
+export async function queueAlertEmail(to: string[], mail: RenderedEmail): Promise<void> {
+  if (to.length === 0) return
+  await enqueue(null, 'alert', to, mail)
+  processOutbox().catch((err) => console.error('[mail] alert send failed', err))
+}
+
 export async function queueTestEmail(to: string): Promise<void> {
   await enqueue(null, 'test', [to], testEmail())
 }

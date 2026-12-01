@@ -335,6 +335,11 @@ export const settingsSchemas = {
       /** Sending window in IST hours; 0-24 means around the clock. */
       startHour: z.number().int().min(0).max(23).default(0),
       endHour: z.number().int().min(1).max(24).default(24),
+      /** Emailed when WhatsApp disconnects (and again when it is back). Empty = no alerts. */
+      alertEmails: z
+        .array(z.string().trim().toLowerCase().email().max(200))
+        .max(10)
+        .default(['bewin@edutou.in', 'sujan@edutou.in', 'whitedevil@edutou.in']),
       /** One is picked at random per message. {name}, {programme}, {whatsapp}. */
       templates: z
         .array(z.string().trim().min(1).max(1000))

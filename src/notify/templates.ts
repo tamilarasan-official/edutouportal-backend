@@ -163,6 +163,61 @@ ${button(adminUrl, 'Open in admin')}
   return { subject, html, text }
 }
 
+export interface WhatsAppAlert {
+  reason: string
+  number: string | null
+  /** When it went down, IST text. */
+  at: string
+  waiting: number
+  adminUrl: string
+}
+
+const fact = (k: string, v: string) =>
+  `<tr><td style="padding:6px 12px 6px 0;color:#71717a;font-size:14px;white-space:nowrap">${esc(k)}</td><td style="padding:6px 0;font-size:14px">${esc(v)}</td></tr>`
+
+/** To the team: WhatsApp stopped sending and needs a look. */
+export function whatsappDownEmail(a: WhatsAppAlert): RenderedEmail {
+  const subject = '⚠️ WhatsApp disconnected: messages are not being sent'
+  const html = layout(
+    subject,
+    `<h1 style="margin:0 0 8px;font-size:20px">WhatsApp is disconnected</h1>
+<p style="margin:0;font-size:15px;line-height:1.6">Enrolment messages are waiting and will not go out until WhatsApp is connected again.</p>
+<table role="presentation" cellpadding="0" cellspacing="0" style="margin:18px 0 0">
+${fact('Reason', a.reason)}
+${fact('Number', a.number ? `+${a.number}` : 'Not known')}
+${fact('Since', a.at)}
+${fact('Messages waiting', String(a.waiting))}
+</table>
+<p style="margin:18px 0 0;font-size:15px;line-height:1.6">Open the WhatsApp page in admin. Click <b>Reconnect now</b>; if it asks for a QR code, click <b>Reset &amp; scan again</b> and scan it from the phone (WhatsApp → Linked devices).</p>
+${button(a.adminUrl, 'Open WhatsApp in admin')}`
+  )
+  const text = [
+    'WhatsApp is disconnected. Enrolment messages are waiting and will not go out until it is connected again.',
+    '',
+    `Reason: ${a.reason}`,
+    `Number: ${a.number ? `+${a.number}` : 'Not known'}`,
+    `Since: ${a.at}`,
+    `Messages waiting: ${a.waiting}`,
+    '',
+    `Open WhatsApp in admin: ${a.adminUrl}`,
+    'Click "Reconnect now"; if it asks for a QR code, click "Reset & scan again" and scan it from the phone (WhatsApp > Linked devices).',
+  ].join('\n')
+  return { subject, html, text }
+}
+
+/** To the team: WhatsApp is connected again after an alert. */
+export function whatsappBackEmail(a: Pick<WhatsAppAlert, 'number' | 'at' | 'waiting' | 'adminUrl'>): RenderedEmail {
+  const subject = '✅ WhatsApp is connected again'
+  const html = layout(
+    subject,
+    `<h1 style="margin:0 0 8px;font-size:20px">WhatsApp is back</h1>
+<p style="margin:0;font-size:15px;line-height:1.6">Connected${a.number ? ` as +${esc(a.number)}` : ''} at ${esc(a.at)}. ${a.waiting ? `${a.waiting} waiting message${a.waiting === 1 ? '' : 's'} will now go out slowly.` : 'Nothing is waiting.'}</p>
+${button(a.adminUrl, 'Open WhatsApp in admin', '#25D366')}`
+  )
+  const text = `WhatsApp is connected again${a.number ? ` as +${a.number}` : ''} at ${a.at}. ${a.waiting} message(s) waiting.\n${a.adminUrl}`
+  return { subject, html, text }
+}
+
 export function testEmail(): RenderedEmail {
   const subject = 'Edutou email test'
   return {
