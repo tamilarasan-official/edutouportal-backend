@@ -782,6 +782,14 @@ cmsRouter.get(
       params.push(programme)
       where.push(`programme_key = $${params.length}`)
     }
+    // payment=paid|pending|failed|refunded|not_required, or "online" for every Razorpay order.
+    const payment = String(req.query.payment ?? '')
+    if (payment === 'online') {
+      where.push('razorpay_order_id IS NOT NULL')
+    } else if (['paid', 'pending', 'failed', 'refunded', 'not_required'].includes(payment)) {
+      params.push(payment)
+      where.push(`payment_status = $${params.length}`)
+    }
     const q = String(req.query.q ?? '').trim()
     if (q) {
       params.push(`%${q.replace(/[%_\\]/g, (m) => `\\${m}`)}%`)

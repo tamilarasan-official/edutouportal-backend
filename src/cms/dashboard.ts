@@ -5,7 +5,7 @@ import { filledSeats, PAYMENT_HOLD_MINUTES, registrationState } from './registra
 import { programmeDataSchema, type ProgrammeData } from './schema.js'
 
 /**
- * GET /api/cms/admin/dashboard?range=today|24h|7d|30d|90d|all&programme=<slug>
+ * GET /api/cms/admin/dashboard?range=today|24h|7d|30d|90d|all&programme=<slug>&month=YYYY-MM
  *
  * Registration analytics for the admin home page, all from the enrolments
  * table, by registration time (created_at), in IST.
@@ -96,6 +96,11 @@ dashboardRouter.get(
       const now = new Date()
       const w = windowFor(range, now)
       const p = [w.since, programme]
+      // Calendar month (IST), default the current one.
+      const nowIst = new Date(now.getTime() + IST_OFFSET)
+      const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.month ?? ''))
+        ? String(req.query.month)
+        : `${nowIst.getUTCFullYear()}-${String(nowIst.getUTCMonth() + 1).padStart(2, '0')}`
 
       // Chart: hourly for today/24h, daily otherwise; "all" starts at the first registration
       // and switches to weekly bars past ~4 months so the chart stays readable.
@@ -110,7 +115,7 @@ dashboardRouter.get(
         if (now.getTime() - seriesStart.getTime() > 120 * DAY) bucket = 'week'
       }
 
-      const [counts, prev, last24h, today, currencies, statuses, series, byProgramme, sources, mediums, campaigns, cities, professions, hours, emails, whatsapp, recent, programmes] =
+      const [counts, prev, last24h, today, currencies, statuses, series, byProgramme, sources, mediums, campaigns, cities, professions, hours, emails, whatsapp, recent, programmes, calendarDays] =
         await Promise.all([
           queryOne<Counts>(`SELECT ${PAYMENT_COUNTS} FROM ${withPay(FILTER)}`, p),
           w.prevStart
@@ -183,6 +188,18 @@ dashboardRouter.get(
           query<{ id: string; slug: string; status: string; data: unknown }>(
             `SELECT id, slug, status, data FROM cms_programmes ORDER BY sort_order, created_at`
           ),
+          // Registrations per IST day of the calendar month.
+          query<{ day: number; total: number; paid: number; revenue: number }>(
+            `SELECT extract(day FROM created_at AT TIME ZONE 'Asia/Kolkata')::int AS day,
+                    count(*)::int AS total,
+                    count(*) FILTER (WHERE payment_status = 'paid')::int AS paid,
+                    COALESCE(sum(amount) FILTER (WHERE payment_status = 'paid' AND currency = 'INR'), 0)::float AS revenue
+               FROM enrolments
+              WHERE to_char(created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM') = $1
+                AND ($2::text IS NULL OR programme_key = $2)
+              GROUP BY 1 ORDER BY 1`,
+            [month, programme]
+          ),
         ])
 
       // Seats and open/closed for each programme (live, not limited to the period).
@@ -195,7 +212,21 @@ dashboardRouter.get(
         parsed.map((r) => {
           const taken = filled.get(r.slug) ?? 0
           const s = registrationState(r.data, taken, now)
-          return [r.slug, { id: r.id, status: r.status, title: r.data.title, open: s.open, reason: s.reason, filled: taken, seats: r.data.schedule.seats ?? null }]
+          return [
+            r.slug,
+            {
+              id: r.id,
+              status: r.status,
+              title: r.data.title,
+              type: r.data.type ?? '',
+              image: r.data.image?.url ?? '',
+              startDate: r.data.schedule.startDate ?? '',
+              open: s.open,
+              reason: s.reason,
+              filled: taken,
+              seats: r.data.schedule.seats ?? null,
+            },
+          ]
         })
       )
       const rows = byProgramme.map((r) => ({ ...r, programme: meta.get(r.key) ?? null }))
@@ -242,6 +273,14 @@ dashboardRouter.get(
             whatsapp: { sent: wa('sent'), pending: wa('pending', 'sending'), failed: wa('failed'), skipped: wa('skipped', 'not_on_whatsapp') },
           },
           recent,
+          calendar: {
+            month,
+            days: calendarDays,
+            // Programme start dates in this month (schedule.startDate is YYYY-MM-DD).
+            events: parsed
+              .filter((r) => r.status === 'published' && (r.data.schedule.startDate ?? '').startsWith(month) && (!programme || r.slug === programme))
+              .map((r) => ({ date: r.data.schedule.startDate, slug: r.slug, title: r.data.title, type: r.data.type ?? '' })),
+          },
           programmeOptions: parsed.map((r) => ({ slug: r.slug, title: r.data.title, status: r.status })),
         },
       })

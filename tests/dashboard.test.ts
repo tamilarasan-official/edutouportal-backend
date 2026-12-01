@@ -105,6 +105,20 @@ describe('GET /api/cms/admin/dashboard', () => {
     assert.deepEqual([paid.total, paid.paid, paid.revenue, paid.programme.seats, paid.programme.filled], [5, 2, 198, 20, 3])
     assert.equal(d.hourly.length, 24)
     assert.equal(d.recent.length, 6)
+    // Calendar of the current IST month, and programme type/image for the list.
+    assert.match(d.calendar.month, /^\d{4}-\d{2}$/)
+    assert.equal(Array.isArray(d.calendar.days) && Array.isArray(d.calendar.events), true)
+    assert.equal(typeof paid.programme.type, 'string')
+  })
+
+  it('lists online payments only with payment=online, and filters by payment state', async () => {
+    const admin = await seed()
+    const online = (await admin.client.get('/api/cms/admin/enrolments?payment=online')).body.data
+    assert.equal(online.length, 5)
+    const paid = (await admin.client.get('/api/cms/admin/enrolments?payment=paid')).body.data
+    assert.equal(paid.length, 2)
+    const old = (await admin.client.get('/api/cms/admin/dashboard?range=all&month=2020-01')).body.data
+    assert.deepEqual([old.calendar.month, old.calendar.days.length, old.calendar.events.length], ['2020-01', 0, 0])
   })
 
   it('includes older registrations for "all" and filters by programme', async () => {
