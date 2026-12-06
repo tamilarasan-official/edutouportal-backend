@@ -8,6 +8,7 @@ import { mailFrom } from '../notify/mailer.js'
 import { enrolmentDetails, processOutbox, queueEnrolmentEmails, queueTestEmail } from '../notify/outbox.js'
 import { filledSeats, lockProgramme, registrationState, type RegistrationState } from './registration.js'
 import { dashboardRouter } from './dashboard.js'
+import { certificatesRouter } from '../certificates/routes.js'
 import { createOrder, toMinorUnits, verifyPaymentSignature } from '../payments/razorpay.js'
 import { CLARITY_DAYS, CLARITY_REPORTS, ClarityError, clarityReport, type ClarityReport } from '../analytics/clarity.js'
 import { backfill, backfillCount, queueStats, queueWhatsApp } from '../whatsapp/queue.js'
@@ -472,6 +473,7 @@ cmsRouter.post(
 
 // Admin: registration analytics dashboard (see dashboard.ts)
 cmsRouter.use(dashboardRouter)
+cmsRouter.use(certificatesRouter)
 
 // ---------------------------------------------------------------------------
 // Admin: programmes
