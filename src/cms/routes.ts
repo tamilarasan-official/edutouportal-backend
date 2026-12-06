@@ -9,7 +9,7 @@ import { enrolmentDetails, processOutbox, queueEnrolmentEmails, queueTestEmail }
 import { filledSeats, lockProgramme, registrationState, type RegistrationState } from './registration.js'
 import { dashboardRouter } from './dashboard.js'
 import { certificatesRouter } from '../certificates/routes.js'
-import { createOrder, toMinorUnits, verifyPaymentSignature } from '../payments/razorpay.js'
+import { createOrder, fetchOrderPayments, toMinorUnits, verifyPaymentSignature } from '../payments/razorpay.js'
 import { CLARITY_DAYS, CLARITY_REPORTS, ClarityError, clarityReport, type ClarityReport } from '../analytics/clarity.js'
 import { backfill, backfillCount, queueStats, queueWhatsApp } from '../whatsapp/queue.js'
 import { connect as whatsappConnect, logout as whatsappLogout, whatsappStatus } from '../whatsapp/connection.js'
@@ -983,6 +983,79 @@ cmsRouter.get(
         webhookConfigured: Boolean(config.RAZORPAY_WEBHOOK_SECRET),
         webhookUrl: `${config.PUBLIC_URL.replace(/\/+$/, '')}/api/payments/razorpay/webhook`,
         totals,
+      },
+    })
+  })
+)
+
+/**
+ * Ask Razorpay which pending/failed orders were actually paid, and fix them.
+ *
+ * Needed because a payment can be captured by Razorpay while the registration
+ * is still 'pending' or 'failed' here -- the browser closed before reporting
+ * back and the webhook was down. For each such order we read Razorpay's own
+ * record; if a payment is captured, markOrderPaid flips it to paid and sends
+ * the confirmation email + WhatsApp that never went out. Reads from Razorpay
+ * and only moves registrations forward to paid; nothing else is touched.
+ */
+cmsRouter.post(
+  '/admin/payments/reconcile',
+  admin,
+  wrap(async (_req, res) => {
+    if (!config.paymentsEnabled) {
+      res.status(400).json({ error: { message: 'Razorpay is not configured.', code: 'NOT_CONFIGURED' } })
+      return
+    }
+    // Oldest first, capped: the ones most likely abandoned, and a bounded number of Razorpay calls.
+    const pending = await query<{ id: string; razorpay_order_id: string }>(
+      `SELECT id, razorpay_order_id FROM enrolments
+        WHERE razorpay_order_id IS NOT NULL AND payment_status IN ('pending', 'failed')
+        ORDER BY created_at
+        LIMIT 500`
+    )
+
+    let nowPaid = 0
+    let stillUnpaid = 0
+    const fixed: { name: string; programme: string }[] = []
+    const errors: string[] = []
+
+    // Small concurrency: kind to Razorpay's rate limit, still quick for a few hundred.
+    const BATCH = 5
+    for (let i = 0; i < pending.length; i += BATCH) {
+      const slice = pending.slice(i, i + BATCH)
+      await Promise.all(
+        slice.map(async (row) => {
+          try {
+            const payments = await fetchOrderPayments(row.razorpay_order_id)
+            const captured = payments.find((p) => p.status === 'captured')
+            if (captured) {
+              const r = await markOrderPaid(row.razorpay_order_id, captured.id)
+              if (r?.firstTime) {
+                nowPaid++
+                const info = await queryOne<{ name: string; programme_title: string }>(
+                  `SELECT name, programme_title FROM enrolments WHERE id = $1`,
+                  [r.enrolmentId]
+                )
+                if (info) fixed.push({ name: info.name, programme: info.programme_title })
+              }
+            } else {
+              stillUnpaid++
+            }
+          } catch (err) {
+            errors.push(`${row.razorpay_order_id}: ${err instanceof Error ? err.message : 'failed'}`)
+          }
+        })
+      )
+    }
+
+    res.json({
+      data: {
+        checked: pending.length,
+        nowPaid,
+        stillUnpaid,
+        fixed: fixed.slice(0, 50),
+        errorCount: errors.length,
+        errors: errors.slice(0, 20),
       },
     })
   })

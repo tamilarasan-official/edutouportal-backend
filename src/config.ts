@@ -210,6 +210,8 @@ const EnvSchema = z.object({
   RAZORPAY_KEY_ID: z.string().optional(),
   RAZORPAY_KEY_SECRET: z.string().optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
+  // Only for pointing a local/staging build at a fake Razorpay. Leave unset in production.
+  RAZORPAY_API_BASE: z.string().url().optional(),
 
   /**
    * Microsoft Clarity Data Export token (Clarity > Settings > Data Export >

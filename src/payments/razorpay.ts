@@ -15,6 +15,8 @@ export function setRazorpayHttp(h: Http | null): void {
   http = h ?? ((...args) => fetch(...args))
 }
 
+const apiBase = () => (config.RAZORPAY_API_BASE ?? 'https://api.razorpay.com').replace(/\/+$/, '')
+
 export interface RazorpayOrder {
   id: string
   amount: number
@@ -33,7 +35,7 @@ export async function createOrder(
 ): Promise<RazorpayOrder> {
   if (!config.paymentsEnabled) throw new Error('Razorpay is not configured')
   const auth = Buffer.from(`${config.RAZORPAY_KEY_ID}:${config.RAZORPAY_KEY_SECRET}`).toString('base64')
-  const res = await http('https://api.razorpay.com/v1/orders', {
+  const res = await http(`${apiBase()}/v1/orders`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Basic ${auth}` },
     body: JSON.stringify({ amount: toMinorUnits(amount), currency, receipt: receipt.slice(0, 40), notes }),
@@ -44,6 +46,31 @@ export async function createOrder(
     throw new Error(`Razorpay order failed (${res.status}): ${body.error?.description ?? 'unknown error'}`)
   }
   return body
+}
+
+export interface RazorpayPayment {
+  id: string
+  status: string // created, authorized, captured, refunded, failed
+  amount: number
+  currency: string
+}
+
+/**
+ * The payments Razorpay has recorded against an order.
+ * https://razorpay.com/docs/api/orders/fetch-payments-for-order/
+ * Used to reconcile registrations whose webhook or browser callback never
+ * arrived: if a payment here is "captured", the money was taken.
+ */
+export async function fetchOrderPayments(orderId: string): Promise<RazorpayPayment[]> {
+  if (!config.paymentsEnabled) throw new Error('Razorpay is not configured')
+  const auth = Buffer.from(`${config.RAZORPAY_KEY_ID}:${config.RAZORPAY_KEY_SECRET}`).toString('base64')
+  const res = await http(`${apiBase()}/v1/orders/${encodeURIComponent(orderId)}/payments`, {
+    headers: { authorization: `Basic ${auth}` },
+    signal: AbortSignal.timeout(15_000),
+  })
+  const body = (await res.json().catch(() => ({}))) as { items?: RazorpayPayment[]; error?: { description?: string } }
+  if (!res.ok) throw new Error(`Razorpay fetch failed (${res.status}): ${body.error?.description ?? 'unknown error'}`)
+  return Array.isArray(body.items) ? body.items : []
 }
 
 function safeEqualHex(a: string, b: string): boolean {

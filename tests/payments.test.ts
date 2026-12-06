@@ -18,6 +18,8 @@ const WEBHOOK_SECRET = 'test_webhook_secret_not_real'
 let sent: { to: string; subject: string; html: string }[] = []
 let orders: { amount: number; currency: string; receipt: string }[] = []
 let failOrders = false
+// order id -> the payment Razorpay reports for it when reconcile asks.
+let capturedByOrder: Record<string, { id: string; status: string }> = {}
 
 const sign = (orderId: string, paymentId: string) => createHmac('sha256', KEY_SECRET).update(`${orderId}|${paymentId}`).digest('hex')
 
@@ -35,13 +37,23 @@ beforeEach(async () => {
   sent = []
   orders = []
   failOrders = false
+  capturedByOrder = {}
   setMailTransport({
     async sendMail(m: { to: string; subject: string; html: string }) {
       sent.push(m)
       return { messageId: 't' }
     },
   } as unknown as Transporter)
-  setRazorpayHttp((async (_url: string, init: RequestInit) => {
+  setRazorpayHttp((async (url: string, init: RequestInit) => {
+    // Reconcile reads the payments recorded against an order.
+    const m = url.match(/\/orders\/([^/]+)\/payments$/)
+    if (m) {
+      const p = capturedByOrder[decodeURIComponent(m[1]!)]
+      return new Response(JSON.stringify({ items: p ? [{ ...p, amount: 9900, currency: 'INR' }] : [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
     if (failOrders) return new Response(JSON.stringify({ error: { description: 'Authentication failed' } }), { status: 401 })
     const body = JSON.parse(String(init.body))
     orders.push(body)
@@ -224,5 +236,46 @@ describe('razorpay webhook', () => {
     assert.equal(st.mode, 'test')
     assert.ok(!st.keyId.includes('dummykey0'), 'key id is masked')
     assert.equal((await (await createUser(base, 'student')).client.get('/api/cms/admin/payments/status')).status, 403)
+  })
+})
+
+describe('reconcile with razorpay', () => {
+  it('marks paid the pending orders Razorpay captured, and sends their emails, but leaves truly unpaid ones', async () => {
+    const a = await admin()
+    await paidProgramme(a, 'paid-webinar', { amount: 99 })
+
+    // Two people start checkout; neither browser reported back.
+    const paid = (await new Client(base).post('/api/cms/enrol', { ...signup, programme: 'paid-webinar' })).body.data.payment
+    const unpaid = (await new Client(base).post('/api/cms/enrol', { name: 'Ravi', email: 'ravi@example.com', phone: '98765 11111', profession: 'Student', city: 'Hosur', programme: 'paid-webinar' })).body.data.payment
+
+    // Razorpay captured the first but has nothing for the second.
+    capturedByOrder[paid.orderId] = { id: 'pay_RECON', status: 'captured' }
+
+    const res = await a.client.post('/api/cms/admin/payments/reconcile', {})
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    assert.deepEqual([res.body.data.checked, res.body.data.nowPaid, res.body.data.stillUnpaid, res.body.data.errorCount], [2, 1, 1, 0])
+    assert.deepEqual(res.body.data.fixed, [{ name: 'Priya Kumar', programme: 'Paid paid-webinar' }])
+    await settle()
+
+    const rows = (await a.client.get('/api/cms/admin/enrolments')).body.data
+    const byEmail = Object.fromEntries(rows.map((r: { email: string; payment_status: string; payment_reference: string | null }) => [r.email, r]))
+    assert.equal(byEmail['priya@example.com'].payment_status, 'paid')
+    assert.equal(byEmail['priya@example.com'].payment_reference, 'pay_RECON')
+    assert.equal(byEmail['ravi@example.com'].payment_status, 'pending')
+    assert.ok(sent.some((m) => m.to === 'priya@example.com'), 'the fixed registration gets its confirmation')
+    assert.ok(!sent.some((m) => m.to === 'ravi@example.com'))
+
+    // Running it again changes nothing and re-sends nothing.
+    const again = await a.client.post('/api/cms/admin/payments/reconcile', {})
+    assert.deepEqual([again.body.data.nowPaid, again.body.data.stillUnpaid], [0, 1])
+    const count = sent.length
+    await settle()
+    assert.equal(sent.length, count)
+    assert.equal(unpaid.orderId.length > 0, true)
+  })
+
+  it('is admins only', async () => {
+    const student = await createUser(base, 'student')
+    assert.equal((await student.client.post('/api/cms/admin/payments/reconcile', {})).status, 403)
   })
 })
