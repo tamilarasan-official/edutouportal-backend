@@ -174,20 +174,21 @@ describe('cms enrolments', () => {
     assert.equal(row.currency, 'INR')
   })
 
-  it('allows one enrolment per email and per number for each programme', async () => {
+  it('blocks a second enrolment for the same email, but allows a shared WhatsApp number for different emails', async () => {
     const admin = await adminWithCategory()
     await admin.client.post('/api/cms/admin/programmes', programme('prog-a'))
     await admin.client.post('/api/cms/admin/programmes', programme('prog-b'))
     const anon = new Client(base)
 
     assert.equal((await anon.post('/api/cms/enrol', { ...signup, programme: 'prog-a' })).status, 201)
+    // Same email + same programme -> blocked (already registered).
     const sameEmail = await anon.post('/api/cms/enrol', { ...signup, programme: 'prog-a', phone: '9000000001' })
     assert.equal(sameEmail.status, 409)
     assert.ok(sameEmail.body.error.errors.email)
+    // A different person sharing the same WhatsApp number -> allowed now.
     const samePhone = await anon.post('/api/cms/enrol', { ...signup, programme: 'prog-a', email: 'x@y.dev', phone: '+91 98765 43210' })
-    assert.equal(samePhone.status, 409)
-    assert.ok(samePhone.body.error.errors.phone)
-
+    assert.equal(samePhone.status, 201, JSON.stringify(samePhone.body))
+    // Same email, different programme -> allowed.
     assert.equal((await anon.post('/api/cms/enrol', { ...signup, programme: 'prog-b' })).status, 201)
     assert.equal((await anon.post('/api/cms/enrol', signup)).status, 201) // general enquiry
   })

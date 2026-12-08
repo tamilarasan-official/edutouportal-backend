@@ -279,3 +279,35 @@ describe('reconcile with razorpay', () => {
     assert.equal((await student.client.post('/api/cms/admin/payments/reconcile', {})).status, 403)
   })
 })
+
+describe('re-enrolment', () => {
+  it('lets an unpaid person retry and complete payment, blocks them once paid, and allows a shared number', async () => {
+    const a = await admin()
+    await paidProgramme(a, 'paid-webinar', { amount: 99 })
+    const c = new Client(base)
+
+    // First attempt: a pending order is created.
+    const first = await c.post('/api/cms/enrol', { ...signup, programme: 'paid-webinar' })
+    assert.equal(first.status, 201)
+    const order1 = first.body.data.payment.orderId
+
+    // They abandoned it and come back with the same email: allowed, a new order, same row reused.
+    const second = await c.post('/api/cms/enrol', { ...signup, programme: 'paid-webinar' })
+    assert.equal(second.status, 201)
+    const order2 = second.body.data.payment.orderId
+    assert.notEqual(order1, order2)
+    assert.equal((await a.client.get('/api/cms/admin/enrolments')).body.data.length, 1, 'the unpaid row is reused, not duplicated')
+
+    // Pay it.
+    assert.equal((await c.post('/api/cms/enrol/verify', { orderId: order2, paymentId: 'pay_R', signature: sign(order2, 'pay_R') })).status, 200)
+
+    // Now the same email is blocked (already paid) -- no second charge.
+    const third = await c.post('/api/cms/enrol', { ...signup, programme: 'paid-webinar' })
+    assert.equal(third.status, 409)
+    assert.ok(third.body.error.errors.email)
+
+    // A classmate on the SAME WhatsApp number, different email, can still enrol.
+    const mate = await c.post('/api/cms/enrol', { ...signup, programme: 'paid-webinar', email: 'mate@example.com' })
+    assert.equal(mate.status, 201, JSON.stringify(mate.body))
+  })
+})

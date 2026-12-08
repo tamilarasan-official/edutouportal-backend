@@ -5,7 +5,7 @@ import { config } from '../config.js'
 import { query, queryOne, transaction } from '../db/pool.js'
 import { requireRole } from '../middleware/auth.js'
 import { mailFrom } from '../notify/mailer.js'
-import { enrolmentDetails, processOutbox, queueEnrolmentEmails, queueTestEmail } from '../notify/outbox.js'
+import { enrolmentDetails, processOutbox, queueEnrolmentEmails, queueNudgeEmail, queueTestEmail } from '../notify/outbox.js'
 import { filledSeats, lockProgramme, registrationState, type RegistrationState } from './registration.js'
 import { dashboardRouter } from './dashboard.js'
 import { certificatesRouter } from '../certificates/routes.js'
@@ -212,8 +212,8 @@ const enrolSchema = z.object({
   utm_campaign: clean(80).optional(),
 })
 
-const DUPLICATE_EMAIL = 'This email is already enrolled for this programme.'
-const DUPLICATE_PHONE = 'This WhatsApp number is already enrolled for this programme.'
+const ALREADY_PAID = 'This email has already paid for this programme — check your inbox for the confirmation.'
+const ALREADY_REGISTERED = 'This email is already registered for this programme.'
 
 cmsRouter.post(
   '/enrol',
@@ -287,24 +287,26 @@ cmsRouter.post(
 
     const whatsapp = `+91${r.phone}`
 
-    // Someone who started an online payment and did not finish may try again:
-    // their unpaid enrolment is reused. Anyone else is a duplicate.
-    const matches = await query<{ id: string; email_match: boolean; phone_match: boolean; payment_status: string; razorpay_order_id: string | null }>(
-      `SELECT id, lower(email) = $2 AS email_match, whatsapp = $3 AS phone_match, payment_status, razorpay_order_id
-         FROM enrolments WHERE programme_key = $1 AND (lower(email) = $2 OR whatsapp = $3)`,
-      [programmeKey, r.email, whatsapp]
+    // Identity for a programme is the email. Re-registering is blocked only when
+    // this email already completed the programme -- paid, or a free place taken.
+    // An unfinished attempt (pending/failed/refunded) is reused so the person can
+    // come back and complete payment as many times as they need, and a different
+    // email may share the same WhatsApp number (e.g. classmates on one number).
+    const existing = await queryOne<{ id: string; payment_status: string }>(
+      `SELECT id, payment_status FROM enrolments WHERE programme_key = $1 AND lower(email) = $2`,
+      [programmeKey, r.email]
     )
-    const retry =
-      collectOnline && matches.length === 1 && matches[0]!.razorpay_order_id && matches[0]!.payment_status !== 'paid'
-        ? matches[0]!
-        : null
-    if (matches.length > 0 && !retry) {
-      const errors: Record<string, string> = {}
-      if (matches.some((m) => m.email_match)) errors.email = DUPLICATE_EMAIL
-      if (matches.some((m) => m.phone_match)) errors.phone = DUPLICATE_PHONE
-      res.status(409).json({ error: { message: 'You are already enrolled for this programme.', code: 'ALREADY_ENROLLED', errors } })
+    if (existing && (existing.payment_status === 'paid' || existing.payment_status === 'not_required')) {
+      res.status(409).json({
+        error: {
+          message: "You're already registered for this programme.",
+          code: 'ALREADY_ENROLLED',
+          errors: { email: existing.payment_status === 'paid' ? ALREADY_PAID : ALREADY_REGISTERED },
+        },
+      })
       return
     }
+    const retry = existing ?? null
 
     let enrolmentId: string
     try {
@@ -320,9 +322,9 @@ cmsRouter.post(
           await db.query(
             `UPDATE enrolments
                 SET name = $2, email = $3, whatsapp = $4, profession = $5, city = $6, amount = $7, currency = $8,
-                    payment_status = 'pending', updated_at = now()
+                    payment_status = $9, paid_at = NULL, payment_reference = NULL, updated_at = now()
               WHERE id = $1`,
-            [retry.id, r.name, r.email, whatsapp, r.profession, r.city, amount, currency]
+            [retry.id, r.name, r.email, whatsapp, r.profession, r.city, amount, currency, paymentStatus]
           )
           return retry.id
         }
@@ -346,9 +348,8 @@ cmsRouter.post(
       }
       const pg = err as { code?: string; constraint?: string }
       if (pg.code === '23505') {
-        const errors =
-          pg.constraint === 'enrolments_programme_whatsapp_key' ? { phone: DUPLICATE_PHONE } : { email: DUPLICATE_EMAIL }
-        res.status(409).json({ error: { message: 'You are already enrolled for this programme.', code: 'ALREADY_ENROLLED', errors } })
+        // A race: the same email submitted twice at once. Only the email is unique now.
+        res.status(409).json({ error: { message: "You're already registered for this programme.", code: 'ALREADY_ENROLLED', errors: { email: ALREADY_REGISTERED } } })
         return
       }
       throw err
@@ -913,6 +914,43 @@ cmsRouter.post(
       return
     }
     res.status(502).json({ error: { message: `Sending failed: ${last?.last_error ?? 'unknown error'}`, code: 'MAIL_FAILED' } })
+  })
+)
+
+/** Re-queue every email that gave up during an outage (e.g. the Gmail login failure). */
+cmsRouter.post(
+  '/admin/email/resend-failed',
+  admin,
+  wrap(async (_req, res) => {
+    const requeued = await query<{ id: string }>(
+      `UPDATE email_outbox SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL
+        WHERE status = 'failed' RETURNING id`
+    )
+    if (requeued.length) processOutbox().catch((err) => console.error('[mail] resend-failed', err))
+    res.json({ data: { requeued: requeued.length } })
+  })
+)
+
+/**
+ * One-off: email everyone who only sent a general enquiry (no programme) and
+ * never paid, inviting them to enrol. Skips anyone already nudged, so pressing
+ * it twice does not double-send.
+ */
+cmsRouter.post(
+  '/admin/email/enquiry-nudge',
+  admin,
+  wrap(async (_req, res) => {
+    const people = await query<{ name: string; email: string }>(
+      `SELECT DISTINCT ON (lower(e.email)) e.name, lower(e.email) AS email
+         FROM enrolments e
+        WHERE e.programme_key = 'general'
+          AND NOT EXISTS (SELECT 1 FROM enrolments p WHERE lower(p.email) = lower(e.email) AND p.payment_status = 'paid')
+          AND NOT EXISTS (SELECT 1 FROM email_outbox o WHERE o.kind = 'nudge' AND o.to_addresses[1] = lower(e.email))
+        ORDER BY lower(e.email), e.created_at DESC`
+    )
+    for (const p of people) await queueNudgeEmail(p.email, p.name)
+    if (people.length) processOutbox().catch((err) => console.error('[mail] enquiry-nudge', err))
+    res.json({ data: { queued: people.length } })
   })
 )
 

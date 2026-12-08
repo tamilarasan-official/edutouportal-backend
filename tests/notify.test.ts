@@ -180,5 +180,54 @@ describe('enrolment emails', () => {
     const student = await createUser(base, 'student')
     assert.equal((await student.client.get('/api/cms/admin/email/status')).status, 403)
     assert.equal((await student.client.post('/api/cms/admin/email/test', { to: 'a@b.dev' })).status, 403)
+    assert.equal((await student.client.post('/api/cms/admin/email/resend-failed', {})).status, 403)
+    assert.equal((await student.client.post('/api/cms/admin/email/enquiry-nudge', {})).status, 403)
+  })
+})
+
+describe('email recovery and nudge', () => {
+  it('re-queues every failed email so they send again', async () => {
+    const admin = await createUser(base, 'admin')
+    await query(
+      `INSERT INTO email_outbox (enrolment_id, kind, to_addresses, subject, html, text_body, status, attempts, last_error)
+       VALUES (NULL, 'confirmation', ARRAY['a@b.dev'], 'Hi', '<p>Hi</p>', 'Hi', 'failed', 5, 'Invalid login 534'),
+              (NULL, 'team', ARRAY['team@b.dev'], 'New', '<p>New</p>', 'New', 'failed', 5, 'Invalid login 534')`
+    )
+    const r = await admin.client.post('/api/cms/admin/email/resend-failed', {})
+    assert.equal(r.status, 200)
+    assert.equal(r.body.data.requeued, 2)
+    await settle()
+    assert.deepEqual(sent.map((m) => m.to).sort(), ['a@b.dev', 'team@b.dev'])
+    assert.equal((await query(`SELECT 1 FROM email_outbox WHERE status = 'failed'`)).length, 0)
+  })
+
+  it('nudges past general-enquiry people once, skips those who paid, and does not double-send', async () => {
+    const admin = await adminWithWebinar()
+    const anon = new Client(base)
+    // Two people only sent a general enquiry (no programme).
+    assert.equal((await anon.post('/api/cms/enrol', { ...signup, email: 'enq1@x.dev', phone: '9000000001' })).status, 201)
+    assert.equal((await anon.post('/api/cms/enrol', { ...signup, email: 'enq2@x.dev', phone: '9000000002' })).status, 201)
+    // enq2 also paid for a programme elsewhere -> must be skipped.
+    await query(
+      `INSERT INTO enrolments (programme_key, programme_title, name, email, whatsapp, profession, city, payment_status)
+       VALUES ('ai-webinar', 'AI Agents Webinar', 'Enq Two', 'enq2@x.dev', '+919000000099', 'Student', 'Chennai', 'paid')`
+    )
+    await settle() // flush the enrolment confirmation/team emails first
+    sent = []
+
+    const r = await admin.client.post('/api/cms/admin/email/enquiry-nudge', {})
+    assert.equal(r.status, 200)
+    assert.equal(r.body.data.queued, 1)
+    await settle()
+    assert.deepEqual(sent.map((m) => m.to), ['enq1@x.dev'])
+    assert.match(sent[0]!.subject, /enquired with Edutou/)
+    assert.match(sent[0]!.text, /programmes/)
+
+    // Pressing it again sends nothing more.
+    sent = []
+    const again = await admin.client.post('/api/cms/admin/email/enquiry-nudge', {})
+    assert.equal(again.body.data.queued, 0)
+    await settle()
+    assert.equal(sent.length, 0)
   })
 })

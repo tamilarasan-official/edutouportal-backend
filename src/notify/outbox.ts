@@ -3,7 +3,7 @@ import { query, queryOne } from '../db/pool.js'
 import { programmeDataSchema, settingsDefaults, settingsSchemas } from '../cms/schema.js'
 import { formatMoney, priceLabel } from '../cms/price.js'
 import { mailer, mailFrom } from './mailer.js'
-import { confirmationEmail, teamEmail, testEmail, type EnrolmentDetails, type RenderedEmail } from './templates.js'
+import { confirmationEmail, enquiryNudgeEmail, teamEmail, testEmail, type EnrolmentDetails, type RenderedEmail } from './templates.js'
 
 /**
  * Email outbox for enrolments.
@@ -141,6 +141,11 @@ export async function queueAlertEmail(to: string[], mail: RenderedEmail): Promis
 
 export async function queueTestEmail(to: string): Promise<void> {
   await enqueue(null, 'test', [to], testEmail())
+}
+
+/** One-off nudge to a past general-enquiry contact. */
+export async function queueNudgeEmail(to: string, name: string): Promise<void> {
+  await enqueue(null, 'nudge', [to], enquiryNudgeEmail(name))
 }
 
 interface Job {

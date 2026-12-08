@@ -218,6 +218,31 @@ ${button(a.adminUrl, 'Open WhatsApp in admin', '#25D366')}`
   return { subject, html, text }
 }
 
+/** One-off invite to people who only sent a general enquiry: come enrol. */
+export function enquiryNudgeEmail(name: string): RenderedEmail {
+  const subject = 'You enquired with Edutou — here are our programmes'
+  const programmes = `${config.SITE_URL.replace(/\/+$/, '')}/programmes`
+  const hi = name ? esc(name.split(' ')[0]!) : 'there'
+  const html = layout(
+    subject,
+    `<h1 style="margin:0 0 8px;font-size:22px">Thanks for your interest in Edutou</h1>
+<p style="margin:0 0 12px;font-size:15px;line-height:1.6">Hi ${hi},</p>
+<p style="margin:0 0 12px;font-size:15px;line-height:1.6">You reached out through our enquiry form but haven't enrolled in a programme yet. Our workshops and bootcamps are filling up fast — take a look and grab your seat.</p>
+${button(programmes, 'See programmes & enrol')}
+<p style="margin:16px 0 0;font-size:15px;line-height:1.6">Questions? Just reply to this email and our team will help.</p>`
+  )
+  const text = [
+    `Hi ${name ? name.split(' ')[0] : 'there'},`,
+    '',
+    "You reached out through our enquiry form but haven't enrolled in a programme yet. Our workshops and bootcamps are filling up fast — take a look and grab your seat.",
+    '',
+    `See programmes & enrol: ${programmes}`,
+    '',
+    'Questions? Just reply to this email and our team will help.',
+  ].join('\n')
+  return { subject, html, text }
+}
+
 export function testEmail(): RenderedEmail {
   const subject = 'Edutou email test'
   return {
