@@ -2,8 +2,13 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
-import { ZipArchive } from 'archiver'
+import type { Archiver } from 'archiver'
+import * as archiverNs from 'archiver'
 import multer from 'multer'
+
+// archiver's ESM build exports ZipArchive as a value; its types don't always
+// name it, so reach it through the namespace with an explicit constructor type.
+const ZipArchive = (archiverNs as unknown as { ZipArchive: new (options?: { zlib?: { level?: number } }) => Archiver }).ZipArchive
 import { config } from '../config.js'
 import { query, queryOne, type SqlParam } from '../db/pool.js'
 import { requireRole } from '../middleware/auth.js'
