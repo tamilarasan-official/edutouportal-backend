@@ -1,9 +1,29 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
+import { randomUUID } from 'node:crypto'
+import { ZipArchive } from 'archiver'
+import multer from 'multer'
 import { config } from '../config.js'
 import { query, queryOne, type SqlParam } from '../db/pool.js'
 import { requireRole } from '../middleware/auth.js'
+import { queueCertificateEmail, processOutbox } from '../notify/outbox.js'
+import { certificateEmail } from '../notify/templates.js'
+import { buildId, FORMAT_COLUMNS, formatInput, formatPatch, listFormats, nextCertificateId, previewCertificateId, toFormat, type FormatRow } from './ids.js'
+import { blankTemplate, measureTemplate, renderCertificate, stampRevoked, type Placeholder } from './render.js'
+import { certPdfKey, deleteCertFile, downloadToken, getCertFile, putCertFile, templateKey } from './store.js'
+
+/** Record an admin action against a certificate, for the audit trail. */
+async function audit(req: Request, action: string, certUuid: string | null, certificateId: string | null, detail: Record<string, unknown> = {}): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO cert_audit_log (cert_uuid, certificate_id, action, actor_id, detail) VALUES ($1, $2, $3, $4, $5)`,
+      [certUuid, certificateId, action, req.actor?.userId ?? null, JSON.stringify(detail)]
+    )
+  } catch (err) {
+    console.error('[certificates] audit write failed', err)
+  }
+}
 
 /**
  * Certificate verification.
@@ -110,6 +130,13 @@ interface Row {
   course_name: string
   issued_on: string | null
   status: 'valid' | 'revoked'
+  program_type: string | null
+  participant_email: string
+  program_date: string | null
+  template_id: string | null
+  file_status: 'none' | 'generated'
+  published: boolean
+  email_status: 'none' | 'pending' | 'sent' | 'failed'
   verify_count: number
   last_verified_at: Date | null
   created_at: Date
@@ -117,7 +144,8 @@ interface Row {
 }
 
 const COLUMNS = `id, certificate_id, holder_name, course_code, course_name, to_char(issued_on, 'YYYY-MM-DD') AS issued_on,
-  status, verify_count, last_verified_at, created_at, updated_at`
+  status, program_type, participant_email, to_char(program_date, 'YYYY-MM-DD') AS program_date, template_id,
+  file_status, published, email_status, verify_count, last_verified_at, created_at, updated_at`
 
 const toAdmin = (r: Row) => ({
   id: r.id,
@@ -127,6 +155,13 @@ const toAdmin = (r: Row) => ({
   courseName: r.course_name,
   issuedOn: r.issued_on,
   status: r.status,
+  programType: r.program_type,
+  participantEmail: r.participant_email,
+  programDate: r.program_date,
+  templateId: r.template_id,
+  hasPdf: r.file_status === 'generated',
+  published: r.published,
+  emailStatus: r.email_status,
   verifyCount: r.verify_count,
   lastVerifiedAt: r.last_verified_at,
   createdAt: r.created_at,
@@ -245,30 +280,114 @@ certificatesRouter.get(
   })
 )
 
+// Add one. Either give a certificate ID, or leave it blank and pick a programme
+// type to have the next ID generated automatically.
+const dateField = (label: string) =>
+  z
+    .string()
+    .optional()
+    .default('')
+    .transform((v, ctx) => {
+      const d = parseDate(v)
+      if (d === null) {
+        ctx.addIssue({ code: 'custom', message: `${label}: "${v}" is not a date. Use 12-03-2025 or 2025-03-12.` })
+        return z.NEVER
+      }
+      return d
+    })
+
+const emailField = z
+  .string()
+  .optional()
+  .default('')
+  .transform((v) => v.trim().toLowerCase())
+  .pipe(z.string().refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v), 'Enter a valid email or leave it blank.'))
+
+const addOneSchema = z.object({
+  certificateId: z.string().optional().default(''),
+  programType: z.string().trim().toLowerCase().optional().default(''),
+  name: text(120),
+  email: emailField,
+  courseCode: text(40).transform((v) => v.toUpperCase()),
+  courseName: text(160),
+  issuedOn: dateField('Issued on'),
+  programDate: dateField('Programme date'),
+  status: z.enum(['valid', 'revoked']).optional().default('valid'),
+})
+
 certificatesRouter.post(
   '/admin/certificates',
   admin,
   wrap(async (req, res) => {
-    const parsed = certificateInput.safeParse(req.body ?? {})
+    const parsed = addOneSchema.safeParse(req.body ?? {})
     if (!parsed.success) return validationError(res, parsed.error)
     const c = parsed.data
-    const r = await queryOne<Row>(
-      `INSERT INTO certificates (certificate_id, holder_name, course_code, course_name, issued_on, status)
-       VALUES ($1, $2, $3, $4, NULLIF($5, '')::date, $6)
-       ON CONFLICT (certificate_id) DO NOTHING
-       RETURNING ${COLUMNS}`,
-      [c.certificateId, c.name, c.courseCode, c.courseName, c.issuedOn, c.status]
-    )
-    if (!r) {
-      res.status(409).json({ error: { message: `${c.certificateId} is already added.`, code: 'DUPLICATE' } })
+    const givenId = normaliseId(c.certificateId)
+    const programType = c.programType || null
+
+    const insert = (certId: string) =>
+      queryOne<Row>(
+        `INSERT INTO certificates (certificate_id, holder_name, participant_email, course_code, course_name, issued_on, program_date, status, program_type)
+         VALUES ($1, $2, $3, $4, $5, NULLIF($6, '')::date, NULLIF($7, '')::date, $8, $9)
+         ON CONFLICT (certificate_id) DO NOTHING
+         RETURNING ${COLUMNS}`,
+        [certId, c.name, c.email, c.courseCode, c.courseName, c.issuedOn, c.programDate, c.status, programType]
+      )
+
+    // A typed-in ID.
+    if (givenId) {
+      if (!ID_RE.test(givenId)) {
+        res.status(422).json({ error: { message: 'Certificate ID: 3 to 60 letters and numbers (- / _ allowed).', code: 'VALIDATION', errors: { certificateId: 'Invalid certificate ID.' } } })
+        return
+      }
+      const r = await insert(givenId)
+      if (!r) {
+        res.status(409).json({ error: { message: `${givenId} is already added.`, code: 'DUPLICATE' } })
+        return
+      }
+      await audit(req, 'created', r.id, r.certificate_id, { source: 'manual' })
+      res.status(201).json({ data: toAdmin(r) })
       return
     }
-    res.status(201).json({ data: toAdmin(r) })
+
+    // No ID: generate one from the chosen programme type, retrying if the
+    // generated value happens to already exist (e.g. a manual ID used it).
+    if (!programType) {
+      res.status(422).json({ error: { message: 'Enter a certificate ID, or choose a programme type to generate one.', code: 'VALIDATION', errors: { certificateId: 'Enter an ID or pick a programme type.' } } })
+      return
+    }
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const certId = await nextCertificateId(programType)
+      if (!certId) {
+        res.status(422).json({ error: { message: `Unknown programme type "${programType}". Add it under ID formats first.`, code: 'VALIDATION', errors: { programType: 'Unknown programme type.' } } })
+        return
+      }
+      const r = await insert(certId)
+      if (r) {
+        await audit(req, 'created', r.id, r.certificate_id, { source: 'generated', programType })
+        res.status(201).json({ data: toAdmin(r) })
+        return
+      }
+    }
+    res.status(409).json({ error: { message: 'Could not generate a free certificate ID. Check the ID format sequence.', code: 'DUPLICATE' } })
   })
 )
 
+const importRow = z.object({
+  certificateId: z.string().optional().default(''),
+  name: text(120),
+  email: emailField,
+  courseCode: text(40).transform((v) => v.toUpperCase()),
+  courseName: text(160),
+  issuedOn: dateField('Issued on'),
+  programDate: dateField('Programme date'),
+})
+type ImportRow = z.output<typeof importRow>
+
 const importSchema = z.object({
   rows: z.array(z.record(z.string(), z.unknown())).min(1, 'The file has no rows.').max(10000, 'Upload at most 10,000 rows at a time.'),
+  /** When set, blank certificate IDs are generated for this programme type. */
+  programType: z.string().trim().toLowerCase().optional().default(''),
   /** What to do with an ID that is already there. */
   existing: z.enum(['skip', 'update']).default('skip'),
 })
@@ -279,32 +398,54 @@ certificatesRouter.post(
   wrap(async (req, res) => {
     const parsed = importSchema.safeParse(req.body ?? {})
     if (!parsed.success) return validationError(res, parsed.error)
+    const programType = parsed.data.programType
 
     const errors: { row: number; certificateId: string; message: string }[] = []
-    const byId = new Map<string, CertificateInput>()
+    const byId = new Map<string, ImportRow>()
     let repeated = 0
-    parsed.data.rows.forEach((raw, i) => {
+
+    for (let i = 0; i < parsed.data.rows.length; i++) {
+      const raw = parsed.data.rows[i]!
       const str = (v: unknown) => (v === null || v === undefined ? '' : String(v))
-      const c = certificateInput.safeParse({
+      const c = importRow.safeParse({
         certificateId: str(raw.certificateId),
         name: str(raw.name),
+        email: str(raw.email),
         courseCode: str(raw.courseCode),
         courseName: str(raw.courseName),
         issuedOn: str(raw.issuedOn),
+        programDate: str(raw.programDate),
       })
       if (!c.success) {
         errors.push({ row: i + 1, certificateId: str(raw.certificateId), message: c.error.issues[0]?.message ?? 'Invalid row' })
-        return
+        continue
       }
-      // The same ID twice in one file: the first row wins, later ones only fill its blanks.
-      const first = byId.get(c.data.certificateId)
+      let id = normaliseId(c.data.certificateId)
+      if (id && !ID_RE.test(id)) {
+        errors.push({ row: i + 1, certificateId: id, message: 'Certificate ID: 3 to 60 letters and numbers (- / _ allowed).' })
+        continue
+      }
+      if (!id) {
+        if (!programType) {
+          errors.push({ row: i + 1, certificateId: '', message: 'No certificate ID. Choose a programme type to generate IDs, or add an ID column.' })
+          continue
+        }
+        const gen = await nextCertificateId(programType)
+        if (!gen) {
+          errors.push({ row: i + 1, certificateId: '', message: `Unknown programme type "${programType}".` })
+          continue
+        }
+        id = gen
+      }
+      const row = { ...c.data, certificateId: id }
+      const first = byId.get(id)
       if (first) {
         repeated++
-        for (const k of ['name', 'courseCode', 'courseName', 'issuedOn'] as const) if (!first[k]) first[k] = c.data[k]
-        return
+        for (const k of ['name', 'email', 'courseCode', 'courseName', 'issuedOn', 'programDate'] as const) if (!first[k]) first[k] = row[k]
+        continue
       }
-      byId.set(c.data.certificateId, c.data)
-    })
+      byId.set(id, row)
+    }
 
     const list = [...byId.values()]
     let added = 0
@@ -313,31 +454,36 @@ certificatesRouter.post(
       const cols = {
         id: list.map((c) => c.certificateId),
         name: list.map((c) => c.name),
+        email: list.map((c) => c.email),
         code: list.map((c) => c.courseCode),
         course: list.map((c) => c.courseName),
         date: list.map((c) => c.issuedOn),
+        pdate: list.map((c) => c.programDate),
       }
       // Update only fills in what the file has: a blank cell never wipes a saved value.
       const onConflict =
         parsed.data.existing === 'update'
           ? `DO UPDATE SET
-               holder_name = COALESCE(NULLIF(EXCLUDED.holder_name, ''), certificates.holder_name),
-               course_code = COALESCE(NULLIF(EXCLUDED.course_code, ''), certificates.course_code),
-               course_name = COALESCE(NULLIF(EXCLUDED.course_name, ''), certificates.course_name),
-               issued_on   = COALESCE(EXCLUDED.issued_on, certificates.issued_on),
-               updated_at  = now()`
+               holder_name       = COALESCE(NULLIF(EXCLUDED.holder_name, ''), certificates.holder_name),
+               participant_email = COALESCE(NULLIF(EXCLUDED.participant_email, ''), certificates.participant_email),
+               course_code       = COALESCE(NULLIF(EXCLUDED.course_code, ''), certificates.course_code),
+               course_name       = COALESCE(NULLIF(EXCLUDED.course_name, ''), certificates.course_name),
+               issued_on         = COALESCE(EXCLUDED.issued_on, certificates.issued_on),
+               program_date      = COALESCE(EXCLUDED.program_date, certificates.program_date),
+               updated_at        = now()`
           : 'DO NOTHING'
       const done = await query<{ inserted: boolean }>(
-        `INSERT INTO certificates (certificate_id, holder_name, course_code, course_name, issued_on)
-         SELECT t.id, t.name, t.code, t.course, NULLIF(t.date, '')::date
-         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS t(id, name, code, course, date)
+        `INSERT INTO certificates (certificate_id, holder_name, participant_email, course_code, course_name, issued_on, program_date, program_type)
+         SELECT t.id, t.name, t.email, t.code, t.course, NULLIF(t.date, '')::date, NULLIF(t.pdate, '')::date, NULLIF($8, '')
+         FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) AS t(id, name, email, code, course, date, pdate)
          ON CONFLICT (certificate_id) ${onConflict}
          RETURNING (xmax = 0) AS inserted`,
-        [cols.id, cols.name, cols.code, cols.course, cols.date]
+        [cols.id, cols.name, cols.email, cols.code, cols.course, cols.date, cols.pdate, programType]
       )
       added = done.filter((d) => d.inserted).length
       updated = done.length - added
     }
+    if (added || updated) await audit(req, 'imported', null, null, { added, updated, programType })
     res.json({
       data: {
         added,
@@ -351,7 +497,17 @@ certificatesRouter.post(
   })
 )
 
-const updateSchema = certificateInput.partial().extend({ certificateId: certificateInput.shape.certificateId.optional() })
+const updateSchema = z.object({
+  certificateId: certificateInput.shape.certificateId.optional(),
+  name: text(120).optional(),
+  email: emailField.optional(),
+  courseCode: text(40).transform((v) => v.toUpperCase()).optional(),
+  courseName: text(160).optional(),
+  issuedOn: dateField('Issued on').optional(),
+  programDate: dateField('Programme date').optional(),
+  status: z.enum(['valid', 'revoked']).optional(),
+  published: z.boolean().optional(),
+})
 
 certificatesRouter.put(
   '/admin/certificates/:id',
@@ -375,12 +531,18 @@ certificatesRouter.put(
     }
     if ('certificateId' in body && c.certificateId) set('certificate_id', c.certificateId)
     if ('name' in body) set('holder_name', c.name ?? '')
+    if ('email' in body) set('participant_email', c.email ?? '')
     if ('courseCode' in body) set('course_code', c.courseCode ?? '')
     if ('courseName' in body) set('course_name', c.courseName ?? '')
     if ('issuedOn' in body) {
       params.push(c.issuedOn ?? '')
       sets.push(`issued_on = NULLIF($${params.length}, '')::date`)
     }
+    if ('programDate' in body) {
+      params.push(c.programDate ?? '')
+      sets.push(`program_date = NULLIF($${params.length}, '')::date`)
+    }
+    if ('published' in body) set('published', c.published ?? false)
     if ('status' in body) set('status', c.status ?? 'valid')
     if (!sets.length) {
       res.status(422).json({ error: { message: 'Nothing to change', code: 'VALIDATION' } })
@@ -396,6 +558,8 @@ certificatesRouter.put(
         res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
         return
       }
+      const action = 'status' in body ? (r.status === 'revoked' ? 'revoked' : 'restored') : 'updated'
+      await audit(req, action, r.id, r.certificate_id, { fields: Object.keys(body) })
       res.json({ data: toAdmin(r) })
     } catch (err) {
       if ((err as { code?: string }).code === '23505') {
@@ -412,11 +576,606 @@ certificatesRouter.delete(
   admin,
   wrap(async (req, res) => {
     const id = String(req.params.id ?? '')
-    const r = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne(`DELETE FROM certificates WHERE id = $1 RETURNING id`, [id]) : null
+    const r = /^[0-9a-f-]{36}$/i.test(id)
+      ? await queryOne<{ id: string; certificate_id: string }>(`DELETE FROM certificates WHERE id = $1 RETURNING id, certificate_id`, [id])
+      : null
     if (!r) {
       res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
       return
     }
+    // cert_uuid is set null by the FK on delete, so keep the business id for the trail.
+    await audit(req, 'deleted', null, r.certificate_id, {})
     res.json({ data: { deleted: true } })
+  })
+)
+
+// ---------------------------------------------------------------------------
+// Admin: certificate ID formats (the ID generator) and history
+// ---------------------------------------------------------------------------
+
+certificatesRouter.get(
+  '/admin/certificates/id-formats',
+  admin,
+  wrap(async (_req, res) => {
+    res.json({ data: await listFormats() })
+  })
+)
+
+certificatesRouter.post(
+  '/admin/certificates/id-formats',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = formatInput.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const d = parsed.data
+    try {
+      const r = await queryOne<FormatRow>(
+        `INSERT INTO cert_id_formats (key, label, prefix, include_year, year, separator, seq_padding, next_seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ${FORMAT_COLUMNS}`,
+        [d.key, d.label, d.prefix, d.includeYear, d.year, d.separator, d.seqPadding, d.nextSeq]
+      )
+      res.status(201).json({ data: toFormat(r!) })
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') {
+        res.status(409).json({ error: { message: `A format with key "${d.key}" already exists.`, code: 'DUPLICATE' } })
+        return
+      }
+      throw err
+    }
+  })
+)
+
+certificatesRouter.put(
+  '/admin/certificates/id-formats/:id',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    if (!/^[0-9a-f-]{36}$/i.test(id)) {
+      res.status(404).json({ error: { message: 'Format not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const parsed = formatPatch.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const map: Record<string, string> = {
+      key: 'key',
+      label: 'label',
+      prefix: 'prefix',
+      includeYear: 'include_year',
+      year: 'year',
+      separator: 'separator',
+      seqPadding: 'seq_padding',
+      nextSeq: 'next_seq',
+    }
+    const sets: string[] = []
+    const params: SqlParam[] = []
+    for (const [k, col] of Object.entries(map)) {
+      if (k in (req.body as object) && (parsed.data as Record<string, unknown>)[k] !== undefined) {
+        params.push((parsed.data as Record<string, SqlParam>)[k]!)
+        sets.push(`${col} = $${params.length}`)
+      }
+    }
+    if (!sets.length) {
+      res.status(422).json({ error: { message: 'Nothing to change', code: 'VALIDATION' } })
+      return
+    }
+    params.push(id)
+    try {
+      const r = await queryOne<FormatRow>(`UPDATE cert_id_formats SET ${sets.join(', ')}, updated_at = now() WHERE id = $${params.length} RETURNING ${FORMAT_COLUMNS}`, params)
+      if (!r) {
+        res.status(404).json({ error: { message: 'Format not found', code: 'NOT_FOUND' } })
+        return
+      }
+      res.json({ data: toFormat(r) })
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') {
+        res.status(409).json({ error: { message: 'Another format already uses that key.', code: 'DUPLICATE' } })
+        return
+      }
+      throw err
+    }
+  })
+)
+
+certificatesRouter.delete(
+  '/admin/certificates/id-formats/:id',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const r = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne(`DELETE FROM cert_id_formats WHERE id = $1 RETURNING id`, [id]) : null
+    if (!r) {
+      res.status(404).json({ error: { message: 'Format not found', code: 'NOT_FOUND' } })
+      return
+    }
+    res.json({ data: { deleted: true } })
+  })
+)
+
+/** The next ID a type would produce, without consuming a number. */
+certificatesRouter.get(
+  '/admin/certificates/id-formats/:key/preview',
+  admin,
+  wrap(async (req, res) => {
+    const next = await previewCertificateId(String(req.params.key ?? '').toLowerCase())
+    if (next === null) {
+      res.status(404).json({ error: { message: 'Unknown programme type', code: 'NOT_FOUND' } })
+      return
+    }
+    res.json({ data: { nextId: next } })
+  })
+)
+
+/** The audit history of one certificate. */
+certificatesRouter.get(
+  '/admin/certificates/:id/history',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    if (!/^[0-9a-f-]{36}$/i.test(id)) {
+      res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const rows = await query<{ action: string; detail: unknown; created_at: Date; actor_email: string | null }>(
+      `SELECT a.action, a.detail, a.created_at, u.email AS actor_email
+         FROM cert_audit_log a LEFT JOIN users u ON u.id = a.actor_id
+        WHERE a.cert_uuid = $1 ORDER BY a.created_at DESC LIMIT 200`,
+      [id]
+    )
+    res.json({ data: rows.map((r) => ({ action: r.action, detail: r.detail, at: r.created_at, by: r.actor_email })) })
+  })
+)
+
+// ===========================================================================
+// Certificate templates, generation, download, distribution (phases 2-6)
+// ===========================================================================
+
+const uploadTemplate = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (['image/png', 'image/jpeg', 'application/pdf'].includes(file.mimetype)) cb(null, true)
+    else cb(new Error('Template must be a PNG, JPG or PDF.'))
+  },
+}).single('file')
+
+const runUpload = (req: Request, res: Response) =>
+  new Promise<void>((resolve) => {
+    uploadTemplate(req, res, (err: unknown) => {
+      if (err) {
+        res.status(400).json({ error: { message: err instanceof Error ? err.message : 'Upload failed', code: 'BAD_UPLOAD' } })
+        return resolve()
+      }
+      resolve()
+    })
+  })
+
+interface TemplateRow {
+  id: string
+  name: string
+  program_type: string
+  file_key: string
+  file_type: 'image' | 'pdf'
+  width: number
+  height: number
+  placeholders: Placeholder[]
+  created_at: Date
+  updated_at: Date
+}
+const TEMPLATE_COLUMNS = `id, name, program_type, file_key, file_type, width, height, placeholders, created_at, updated_at`
+const toTemplate = (r: TemplateRow) => ({
+  id: r.id,
+  name: r.name,
+  programType: r.program_type,
+  fileType: r.file_type,
+  width: Number(r.width),
+  height: Number(r.height),
+  placeholders: r.placeholders,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+})
+
+const placeholderSchema = z.object({
+  field: z.enum(['name', 'program', 'program_date', 'certificate_id', 'issue_date']),
+  xPct: z.number().min(0).max(1),
+  yPct: z.number().min(0).max(1),
+  sizePct: z.number().min(0.005).max(0.5),
+  align: z.enum(['left', 'center', 'right']).default('center'),
+  color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).default('#111111'),
+  bold: z.boolean().default(false),
+})
+
+// --- templates -------------------------------------------------------------
+
+certificatesRouter.get(
+  '/admin/certificate-templates',
+  admin,
+  wrap(async (_req, res) => {
+    const rows = await query<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates ORDER BY created_at DESC`)
+    res.json({ data: rows.map(toTemplate) })
+  })
+)
+
+certificatesRouter.post(
+  '/admin/certificate-templates',
+  admin,
+  wrap(async (req, res) => {
+    await runUpload(req, res)
+    if (res.headersSent) return
+    const file = (req as Request & { file?: { buffer: Buffer; mimetype: string } }).file
+    if (!file) {
+      res.status(400).json({ error: { message: 'Choose a template file (PNG, JPG or PDF).', code: 'NO_FILE' } })
+      return
+    }
+    const name = String((req.body?.name ?? '')).trim().slice(0, 100) || 'Template'
+    const programType = String((req.body?.programType ?? '')).trim().toLowerCase().slice(0, 40)
+    let info
+    try {
+      info = await measureTemplate(file.buffer)
+    } catch {
+      res.status(400).json({ error: { message: 'That file could not be read as a certificate template.', code: 'BAD_TEMPLATE' } })
+      return
+    }
+    const id = randomUUID()
+    const ext = file.mimetype === 'application/pdf' ? 'pdf' : file.mimetype === 'image/png' ? 'png' : 'jpg'
+    const key = templateKey(id, ext)
+    await putCertFile(key, file.buffer, file.mimetype)
+    const r = await queryOne<TemplateRow>(
+      `INSERT INTO cert_templates (id, name, program_type, file_key, file_type, width, height)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${TEMPLATE_COLUMNS}`,
+      [id, name, programType, key, info.type, info.width, info.height]
+    )
+    res.status(201).json({ data: toTemplate(r!) })
+  })
+)
+
+certificatesRouter.get(
+  '/admin/certificate-templates/:id/file',
+  admin,
+  wrap(async (req, res) => {
+    const t = await queryOne<{ file_key: string; file_type: string }>(`SELECT file_key, file_type FROM cert_templates WHERE id = $1`, [String(req.params.id ?? '')])
+    if (!t) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const bytes = await getCertFile(t.file_key)
+    if (!bytes) {
+      res.status(404).json({ error: { message: 'Template file missing', code: 'NOT_FOUND' } })
+      return
+    }
+    res.setHeader('Content-Type', t.file_type === 'pdf' ? 'application/pdf' : t.file_key.endsWith('.png') ? 'image/png' : 'image/jpeg')
+    res.setHeader('Cache-Control', 'private, max-age=300')
+    res.send(bytes)
+  })
+)
+
+const templatePatch = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  programType: z.string().trim().toLowerCase().max(40).optional(),
+  placeholders: z.array(placeholderSchema).max(10).optional(),
+})
+
+certificatesRouter.put(
+  '/admin/certificate-templates/:id',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    if (!/^[0-9a-f-]{36}$/i.test(id)) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const parsed = templatePatch.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const d = parsed.data
+    const sets: string[] = []
+    const params: SqlParam[] = []
+    if (d.name !== undefined) (params.push(d.name), sets.push(`name = $${params.length}`))
+    if (d.programType !== undefined) (params.push(d.programType), sets.push(`program_type = $${params.length}`))
+    if (d.placeholders !== undefined) (params.push(JSON.stringify(d.placeholders)), sets.push(`placeholders = $${params.length}::jsonb`))
+    if (!sets.length) {
+      res.status(422).json({ error: { message: 'Nothing to change', code: 'VALIDATION' } })
+      return
+    }
+    params.push(id)
+    const r = await queryOne<TemplateRow>(`UPDATE cert_templates SET ${sets.join(', ')}, updated_at = now() WHERE id = $${params.length} RETURNING ${TEMPLATE_COLUMNS}`, params)
+    if (!r) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    res.json({ data: toTemplate(r) })
+  })
+)
+
+certificatesRouter.delete(
+  '/admin/certificate-templates/:id',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const t = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<{ file_key: string }>(`DELETE FROM cert_templates WHERE id = $1 RETURNING file_key`, [id]) : null
+    if (!t) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    await deleteCertFile(t.file_key)
+    res.json({ data: { deleted: true } })
+  })
+)
+
+// --- generation ------------------------------------------------------------
+
+const certValues = (c: Row) => ({
+  name: c.holder_name,
+  program: c.course_name,
+  program_date: c.program_date ? formatNiceDate(c.program_date) : '',
+  certificate_id: c.certificate_id,
+  issue_date: c.issued_on ? formatNiceDate(c.issued_on) : '',
+})
+
+function formatNiceDate(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number)
+  const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+  return `${d} ${months[(m ?? 1) - 1]} ${y}`
+}
+
+async function templateInput(templateId: string | null): Promise<{ bytes: Buffer; type: 'image' | 'pdf'; placeholders: Placeholder[]; templateId: string | null }> {
+  if (templateId) {
+    const t = await queryOne<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates WHERE id = $1`, [templateId])
+    if (t) {
+      const bytes = await getCertFile(t.file_key)
+      if (bytes) return { bytes, type: t.file_type, placeholders: t.placeholders, templateId: t.id }
+    }
+  }
+  // No template chosen (or missing file): a plain bordered certificate with sensible default spots.
+  const blank = await blankTemplate()
+  const placeholders: Placeholder[] = [
+    { field: 'name', xPct: 0.5, yPct: 0.42, sizePct: 0.06, align: 'center', color: '#111111', bold: true },
+    { field: 'program', xPct: 0.5, yPct: 0.56, sizePct: 0.035, align: 'center', color: '#333333', bold: false },
+    { field: 'certificate_id', xPct: 0.5, yPct: 0.86, sizePct: 0.022, align: 'center', color: '#777777', bold: false },
+  ]
+  return { bytes: blank.bytes, type: blank.type, placeholders, templateId: null }
+}
+
+async function generateOne(cert: Row, templateId: string | null): Promise<Row> {
+  const t = await templateInput(templateId)
+  const pdf = await renderCertificate({
+    template: { bytes: t.bytes, type: t.type },
+    placeholders: t.placeholders,
+    values: certValues(cert),
+    revoked: false,
+  })
+  const key = certPdfKey(cert.id)
+  await putCertFile(key, Buffer.from(pdf), 'application/pdf')
+  const updated = await queryOne<Row>(
+    `UPDATE certificates
+        SET pdf_key = $2, file_status = 'generated', template_id = $3,
+            download_token = COALESCE(download_token, $4), updated_at = now()
+      WHERE id = $1 RETURNING ${COLUMNS}`,
+    [cert.id, key, t.templateId, downloadToken()]
+  )
+  return updated!
+}
+
+certificatesRouter.post(
+  '/admin/certificates/:id/generate',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const cert = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<Row>(`SELECT ${COLUMNS} FROM certificates WHERE id = $1`, [id]) : null
+    if (!cert) {
+      res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const templateId = typeof req.body?.templateId === 'string' && /^[0-9a-f-]{36}$/i.test(req.body.templateId) ? req.body.templateId : null
+    const updated = await generateOne(cert, templateId)
+    await audit(req, 'generated', cert.id, cert.certificate_id, { templateId })
+    res.json({ data: toAdmin(updated) })
+  })
+)
+
+const idsSchema = z.object({
+  ids: z.array(z.string().regex(/^[0-9a-f-]{36}$/i)).min(1).max(5000),
+  templateId: z.string().regex(/^[0-9a-f-]{36}$/i).optional(),
+})
+
+certificatesRouter.post(
+  '/admin/certificates/generate-batch',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = idsSchema.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const templateId = parsed.data.templateId ?? null
+    let done = 0
+    const errors: string[] = []
+    for (const id of parsed.data.ids) {
+      const cert = await queryOne<Row>(`SELECT ${COLUMNS} FROM certificates WHERE id = $1`, [id])
+      if (!cert) continue
+      try {
+        await generateOne(cert, templateId)
+        done++
+      } catch (err) {
+        errors.push(`${cert.certificate_id}: ${err instanceof Error ? err.message : 'failed'}`)
+      }
+    }
+    await audit(req, 'generated', null, null, { count: done, templateId })
+    res.json({ data: { generated: done, errorCount: errors.length, errors: errors.slice(0, 20) } })
+  })
+)
+
+// --- download (admin) ------------------------------------------------------
+
+async function streamCertPdf(res: Response, cert: { id: string; certificate_id: string; pdf_key: string | null; status?: string }, revoked = false): Promise<boolean> {
+  if (!cert.pdf_key) return false
+  const bytes = await getCertFile(cert.pdf_key)
+  if (!bytes) return false
+  const out = revoked ? Buffer.from(await stampRevoked(bytes)) : bytes
+  res.setHeader('Content-Type', 'application/pdf')
+  res.setHeader('Content-Disposition', `inline; filename="${cert.certificate_id}.pdf"`)
+  res.send(out)
+  return true
+}
+
+certificatesRouter.get(
+  '/admin/certificates/:id/pdf',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const cert = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<Row & { pdf_key: string | null }>(`SELECT ${COLUMNS}, pdf_key FROM certificates WHERE id = $1`, [id]) : null
+    if (!cert || !(await streamCertPdf(res, cert, cert.status === 'revoked'))) {
+      if (!res.headersSent) res.status(404).json({ error: { message: 'No certificate file. Generate it first.', code: 'NOT_GENERATED' } })
+    }
+  })
+)
+
+certificatesRouter.post(
+  '/admin/certificates/download-zip',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = z.object({ ids: z.array(z.string().regex(/^[0-9a-f-]{36}$/i)).min(1).max(5000) }).safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const rows = await query<{ certificate_id: string; pdf_key: string | null }>(
+      `SELECT certificate_id, pdf_key FROM certificates WHERE id = ANY($1::uuid[]) AND file_status = 'generated'`,
+      [parsed.data.ids]
+    )
+    if (rows.length === 0) {
+      res.status(404).json({ error: { message: 'None of these are generated yet.', code: 'NOT_GENERATED' } })
+      return
+    }
+    res.setHeader('Content-Type', 'application/zip')
+    res.setHeader('Content-Disposition', `attachment; filename="certificates.zip"`)
+    const zip = new ZipArchive({ zlib: { level: 6 } })
+    zip.on('error', (err: Error) => {
+      console.error('[certificates] zip error', err)
+      if (!res.headersSent) res.status(500).end()
+    })
+    zip.pipe(res)
+    for (const r of rows) {
+      if (!r.pdf_key) continue
+      const bytes = await getCertFile(r.pdf_key)
+      if (bytes) zip.append(bytes, { name: `${r.certificate_id}.pdf` })
+    }
+    await zip.finalize()
+  })
+)
+
+// --- email distribution ----------------------------------------------------
+
+const emailSchema = z.object({
+  attach: z.boolean().default(false),
+  subject: z.string().trim().max(200).optional(),
+  body: z.string().trim().max(4000).optional(),
+})
+
+function certDownloadUrl(token: string): string {
+  return `${config.SITE_URL.replace(/\/+$/, '')}/certificate?c=${encodeURIComponent(token)}`
+}
+
+async function emailCert(cert: Row & { pdf_key: string | null; download_token: string | null }, opts: { attach: boolean; subject?: string; body?: string }): Promise<string | null> {
+  if (!cert.participant_email) return 'No email address on this certificate.'
+  if (cert.file_status !== 'generated' || !cert.download_token) return 'Generate the certificate first.'
+  const mail = certificateEmail({
+    name: cert.holder_name,
+    programme: cert.course_name,
+    certificateId: cert.certificate_id,
+    downloadUrl: certDownloadUrl(cert.download_token),
+    attached: opts.attach,
+    subjectTemplate: opts.subject,
+    bodyTemplate: opts.body,
+  })
+  const attachment = opts.attach && cert.pdf_key ? { key: cert.pdf_key, name: `${cert.certificate_id}.pdf` } : undefined
+  await queueCertificateEmail(cert.id, cert.participant_email, mail, attachment)
+  return null
+}
+
+const CERT_FULL = `${COLUMNS}, pdf_key, download_token`
+
+certificatesRouter.post(
+  '/admin/certificates/:id/email',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const parsed = emailSchema.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const cert = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<Row & { pdf_key: string | null; download_token: string | null }>(`SELECT ${CERT_FULL} FROM certificates WHERE id = $1`, [id]) : null
+    if (!cert) {
+      res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const problem = await emailCert(cert, parsed.data)
+    if (problem) {
+      res.status(422).json({ error: { message: problem, code: 'CANNOT_EMAIL' } })
+      return
+    }
+    await audit(req, 'emailed', cert.id, cert.certificate_id, { to: cert.participant_email, attach: parsed.data.attach })
+    processOutbox().catch(() => {})
+    res.json({ data: { queued: true } })
+  })
+)
+
+certificatesRouter.post(
+  '/admin/certificates/email-batch',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = z
+      .object({ ids: z.array(z.string().regex(/^[0-9a-f-]{36}$/i)).min(1).max(5000), attach: z.boolean().default(false), subject: z.string().trim().max(200).optional(), body: z.string().trim().max(4000).optional() })
+      .safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    let queued = 0
+    const skipped: string[] = []
+    for (const id of parsed.data.ids) {
+      const cert = await queryOne<Row & { pdf_key: string | null; download_token: string | null }>(`SELECT ${CERT_FULL} FROM certificates WHERE id = $1`, [id])
+      if (!cert) continue
+      const problem = await emailCert(cert, { attach: parsed.data.attach, subject: parsed.data.subject, body: parsed.data.body })
+      if (problem) skipped.push(`${cert.certificate_id}: ${problem}`)
+      else queued++
+    }
+    await audit(req, 'emailed', null, null, { count: queued })
+    processOutbox().catch(() => {})
+    res.json({ data: { queued, skippedCount: skipped.length, skipped: skipped.slice(0, 20) } })
+  })
+)
+
+// --- dashboard metrics -----------------------------------------------------
+
+certificatesRouter.get(
+  '/admin/certificates/dashboard',
+  admin,
+  wrap(async (_req, res) => {
+    const s = await queryOne<Record<string, number>>(
+      `SELECT
+         count(*)::int AS total,
+         count(*) FILTER (WHERE status = 'valid')::int AS valid,
+         count(*) FILTER (WHERE status = 'revoked')::int AS revoked,
+         count(*) FILTER (WHERE file_status = 'generated')::int AS generated,
+         count(*) FILTER (WHERE published)::int AS published,
+         count(*) FILTER (WHERE email_status = 'sent')::int AS emails_sent,
+         count(*) FILTER (WHERE email_status = 'pending')::int AS emails_pending,
+         count(*) FILTER (WHERE email_status = 'failed')::int AS emails_failed,
+         coalesce(sum(verify_count), 0)::int AS checks
+       FROM certificates`
+    )
+    const templates = await queryOne<{ n: number }>(`SELECT count(*)::int AS n FROM cert_templates`)
+    res.json({ data: { ...s, templates: templates?.n ?? 0 } })
+  })
+)
+
+// --- public magic link -----------------------------------------------------
+
+certificatesRouter.get(
+  '/certificates/download/:token',
+  wrap(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store')
+    const token = String(req.params.token ?? '')
+    if (!token || token.length < 10) {
+      res.status(404).json({ error: { message: 'Not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const cert = await queryOne<{ id: string; certificate_id: string; pdf_key: string | null; status: string; published: boolean }>(
+      `SELECT id, certificate_id, pdf_key, status, published FROM certificates WHERE download_token = $1`,
+      [token]
+    )
+    if (!cert || !cert.published || !cert.pdf_key) {
+      res.status(404).json({ error: { message: 'This certificate link is not available.', code: 'NOT_FOUND' } })
+      return
+    }
+    const ok = await streamCertPdf(res, cert, cert.status === 'revoked')
+    if (!ok && !res.headersSent) res.status(404).json({ error: { message: 'Certificate file missing.', code: 'NOT_FOUND' } })
   })
 )

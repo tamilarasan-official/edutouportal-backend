@@ -1,5 +1,6 @@
 import { config } from '../config.js'
 import { query, queryOne } from '../db/pool.js'
+import { getCertFile } from '../certificates/store.js'
 import { programmeDataSchema, settingsDefaults, settingsSchemas } from '../cms/schema.js'
 import { formatMoney, priceLabel } from '../cms/price.js'
 import { mailer, mailFrom } from './mailer.js'
@@ -103,12 +104,31 @@ export async function enrolmentDetails(enrolmentId: string): Promise<EnrolmentDe
   }
 }
 
-async function enqueue(enrolmentId: string | null, kind: string, to: string[], mail: RenderedEmail): Promise<void> {
+interface EnqueueExtra {
+  attachment?: { key: string; name: string }
+  certificateId?: string
+}
+
+async function enqueue(enrolmentId: string | null, kind: string, to: string[], mail: RenderedEmail, extra: EnqueueExtra = {}): Promise<void> {
   await query(
-    `INSERT INTO email_outbox (enrolment_id, kind, to_addresses, subject, html, text_body)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [enrolmentId, kind, to, mail.subject, mail.html, mail.text]
+    `INSERT INTO email_outbox (enrolment_id, kind, to_addresses, subject, html, text_body, attachment_key, attachment_name, certificate_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [enrolmentId, kind, to, mail.subject, mail.html, mail.text, extra.attachment?.key ?? null, extra.attachment?.name ?? null, extra.certificateId ?? null]
   )
+}
+
+/**
+ * Queue a participant's certificate email: a secure download link, and the PDF
+ * as an attachment when asked. Marks the certificate's email_status pending.
+ */
+export async function queueCertificateEmail(
+  certificateId: string,
+  to: string,
+  mail: RenderedEmail,
+  attachment?: { key: string; name: string }
+): Promise<void> {
+  await enqueue(null, 'certificate', [to], mail, { attachment, certificateId })
+  await query(`UPDATE certificates SET email_status = 'pending' WHERE id = $1`, [certificateId])
 }
 
 /** Queue the confirmation and team emails for a new enrolment, per the admin's settings. */
@@ -156,6 +176,20 @@ interface Job {
   html: string
   text_body: string
   attempts: number
+  attachment_key: string | null
+  attachment_name: string | null
+  certificate_id: string | null
+}
+
+/** Fetch a stored certificate PDF to attach to an email. */
+async function loadAttachment(key: string, filename: string): Promise<{ filename: string; content: Buffer }[] | undefined> {
+  try {
+    const content = await getCertFile(key)
+    return content ? [{ filename, content }] : undefined
+  } catch (err) {
+    console.error('[mail] could not load certificate attachment', err)
+    return undefined
+  }
 }
 
 let running: Promise<number> | null = null
@@ -180,12 +214,15 @@ async function sendDue(): Promise<number> {
          ORDER BY created_at
          LIMIT 20
          FOR UPDATE SKIP LOCKED)
-      RETURNING id, kind, to_addresses, subject, html, text_body, attempts`
+      RETURNING id, kind, to_addresses, subject, html, text_body, attempts, attachment_key, attachment_name, certificate_id`
   )
 
   let sent = 0
   for (const job of jobs) {
     try {
+      const attachments = job.attachment_key
+        ? await loadAttachment(job.attachment_key, job.attachment_name ?? 'certificate.pdf')
+        : undefined
       await transport.sendMail({
         from: mailFrom(),
         // Team notifications go to everyone at once; replies reach the sender.
@@ -193,8 +230,10 @@ async function sendDue(): Promise<number> {
         subject: job.subject,
         html: job.html,
         text: job.text_body,
+        ...(attachments ? { attachments } : {}),
       })
       await query(`UPDATE email_outbox SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1`, [job.id])
+      if (job.certificate_id) await query(`UPDATE certificates SET email_status = 'sent' WHERE id = $1`, [job.certificate_id])
       sent += 1
     } catch (err) {
       const message = (err as Error).message?.slice(0, 500) ?? 'Unknown error'
@@ -206,6 +245,7 @@ async function sendDue(): Promise<number> {
           WHERE id = $1`,
         [job.id, final ? 'failed' : 'pending', message, 2 ** (job.attempts - 1)]
       )
+      if (final && job.certificate_id) await query(`UPDATE certificates SET email_status = 'failed' WHERE id = $1`, [job.certificate_id])
       console.error(`[mail] ${job.kind} email failed (attempt ${job.attempts}/${MAX_ATTEMPTS}): ${message}`)
     }
   }

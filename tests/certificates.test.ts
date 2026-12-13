@@ -115,7 +115,90 @@ describe('certificates', () => {
     const student = await createUser(base, 'student')
     assert.equal((await student.client.get('/api/cms/admin/certificates')).status, 403)
     assert.equal((await student.client.request('POST', '/api/cms/admin/certificates/import', { rows: [{ certificateId: 'EDU1' }] })).status, 403)
+    assert.equal((await student.client.get('/api/cms/admin/certificates/id-formats')).status, 403)
     const anon = await fetch(`${base}/api/cms/admin/certificates`)
     assert.equal(anon.status, 401)
+  })
+})
+
+describe('certificate ID formats and generation', () => {
+  it('creates a format, previews and generates sequential IDs with the chosen shape', async () => {
+    const admin = await createUser(base, 'admin')
+    const made = await admin.client.request('POST', '/api/cms/admin/certificates/id-formats', {
+      key: 'free-webinar',
+      label: 'Free Webinar',
+      prefix: 'edw',
+      year: 2026,
+      seqPadding: 4,
+    })
+    assert.equal(made.status, 201, JSON.stringify(made.body))
+    assert.equal(made.body.data.prefix, 'EDW')
+    assert.equal(made.body.data.nextId, 'EDW-2026-0001')
+
+    // Preview does not consume a number.
+    assert.equal((await admin.client.get('/api/cms/admin/certificates/id-formats/free-webinar/preview')).body.data.nextId, 'EDW-2026-0001')
+
+    // Add two with a blank ID -> auto-generated, sequential.
+    const a = await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'free-webinar', name: 'Asha' })
+    const b = await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'free-webinar', name: 'Bala' })
+    assert.equal(a.body.data.certificateId, 'EDW-2026-0001')
+    assert.equal(b.body.data.certificateId, 'EDW-2026-0002')
+    assert.equal(a.body.data.programType, 'free-webinar')
+    assert.equal((await verify('EDW-2026-0001')).body.data.name, 'Asha')
+
+    // Editing the format (padding, year, next number) changes future IDs.
+    const list = (await admin.client.get('/api/cms/admin/certificates/id-formats')).body.data
+    const fmt = list.find((f: { key: string }) => f.key === 'free-webinar')
+    await admin.client.request('PUT', `/api/cms/admin/certificates/id-formats/${fmt.id}`, { includeYear: false, seqPadding: 5, nextSeq: 50, separator: '' })
+    const c = await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'free-webinar', name: 'Chitra' })
+    assert.equal(c.body.data.certificateId, 'EDW00050')
+  })
+
+  it('needs an ID or a known programme type, and separate types keep separate sequences', async () => {
+    const admin = await createUser(base, 'admin')
+    // No ID and no type -> rejected.
+    assert.equal((await admin.client.request('POST', '/api/cms/admin/certificates', { name: 'No ID' })).status, 422)
+    // Unknown type -> rejected.
+    assert.equal((await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'nope', name: 'X' })).status, 422)
+
+    await admin.client.request('POST', '/api/cms/admin/certificates/id-formats', { key: 'workshop', label: 'Workshop', prefix: 'EDWK', year: 2026 })
+    await admin.client.request('POST', '/api/cms/admin/certificates/id-formats', { key: 'internship', label: 'Internship', prefix: 'EDI', year: 2026 })
+    const w = await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'workshop', name: 'W' })
+    const i = await admin.client.request('POST', '/api/cms/admin/certificates', { programType: 'internship', name: 'I' })
+    assert.equal(w.body.data.certificateId, 'EDWK-2026-0001')
+    assert.equal(i.body.data.certificateId, 'EDI-2026-0001')
+
+    // Duplicate key is rejected.
+    assert.equal((await admin.client.request('POST', '/api/cms/admin/certificates/id-formats', { key: 'workshop', label: 'Dup', prefix: 'EDX' })).status, 409)
+  })
+
+  it('bulk-imports participants without IDs, generating them for a programme type', async () => {
+    const admin = await createUser(base, 'admin')
+    await admin.client.request('POST', '/api/cms/admin/certificates/id-formats', { key: 'webinar', label: 'Webinar', prefix: 'EDW', year: 2026 })
+    const up = await admin.client.request('POST', '/api/cms/admin/certificates/import', {
+      programType: 'webinar',
+      rows: [
+        { name: 'Asha', email: 'asha@x.dev', courseName: 'First Principles' },
+        { name: 'Bala', email: 'bala@x.dev', courseName: 'First Principles' },
+      ],
+    })
+    assert.equal(up.status, 200, JSON.stringify(up.body))
+    assert.deepEqual([up.body.data.added, up.body.data.errorCount], [2, 0])
+    assert.equal((await verify('EDW-2026-0001')).body.data.name, 'Asha')
+    assert.equal((await verify('EDW-2026-0002')).body.data.name, 'Bala')
+    // Without IDs and without a type -> each row errors.
+    const noType = await admin.client.request('POST', '/api/cms/admin/certificates/import', { rows: [{ name: 'Nobody' }] })
+    assert.equal(noType.body.data.errorCount, 1)
+  })
+
+  it('writes an audit trail an admin can read', async () => {
+    const admin = await createUser(base, 'admin')
+    const c = (await admin.client.request('POST', '/api/cms/admin/certificates', { certificateId: 'AUD1', name: 'Mani' })).body.data
+    await admin.client.request('PUT', `/api/cms/admin/certificates/${c.id}`, { status: 'revoked' })
+    const history = (await admin.client.get(`/api/cms/admin/certificates/${c.id}/history`)).body.data
+    assert.deepEqual(
+      history.map((h: { action: string }) => h.action),
+      ['revoked', 'created']
+    )
   })
 })

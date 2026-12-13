@@ -243,6 +243,55 @@ ${button(programmes, 'See programmes & enrol')}
   return { subject, html, text }
 }
 
+export interface CertificateMail {
+  name: string
+  programme: string
+  certificateId: string
+  downloadUrl: string
+  attached: boolean
+  subjectTemplate?: string
+  bodyTemplate?: string
+}
+
+/** A participant's certificate: a secure download link, optionally with the PDF attached. */
+export function certificateEmail(c: CertificateMail): RenderedEmail {
+  const first = c.name ? c.name.split(' ')[0]! : 'there'
+  const subject = (c.subjectTemplate && c.subjectTemplate.trim() ? c.subjectTemplate : `Your ${c.programme || 'Edutou'} certificate`)
+    .replace(/\{name\}/g, c.name)
+    .replace(/\{programme\}/g, c.programme)
+  const intro = (c.bodyTemplate && c.bodyTemplate.trim()
+    ? c.bodyTemplate
+    : `Hi {name}, congratulations on completing {programme}! Your certificate is ready.`
+  )
+    .replace(/\{name\}/g, c.name || first)
+    .replace(/\{programme\}/g, c.programme || 'your programme')
+  const html = layout(
+    subject,
+    `<h1 style="margin:0 0 8px;font-size:22px">Your certificate is ready 🎓</h1>
+<p style="margin:0 0 12px;font-size:15px;line-height:1.6">${esc(intro).replace(/\n/g, '<br>')}</p>
+${rows([
+  ['Certificate ID', c.certificateId],
+  ['Programme', c.programme],
+])}
+<p style="margin:0 0 12px;font-size:15px;line-height:1.6">${c.attached ? 'Your certificate is attached as a PDF. You can also view and download it online:' : 'View and download your certificate here:'}</p>
+${button(c.downloadUrl, 'View your certificate')}
+<p style="margin:16px 0 0;font-size:14px;line-height:1.6">Anyone can confirm it is genuine at ${esc(config.SITE_URL.replace(/^https?:\/\//, ''))}/verify-certificate using the ID above.</p>`
+  )
+  const text = [
+    `Hi ${c.name || first},`,
+    '',
+    intro,
+    '',
+    `Certificate ID: ${c.certificateId}`,
+    `Programme: ${c.programme}`,
+    '',
+    `${c.attached ? 'Your certificate is attached. You can also view it online: ' : 'View and download: '}${c.downloadUrl}`,
+    '',
+    `Verify it at ${config.SITE_URL.replace(/^https?:\/\//, '')}/verify-certificate`,
+  ].join('\n')
+  return { subject, html, text }
+}
+
 export function testEmail(): RenderedEmail {
   const subject = 'Edutou email test'
   return {

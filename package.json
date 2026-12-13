@@ -35,7 +35,9 @@
     "qrcode": "1.5.4",
     "sharp": "^0.35.3",
     "ws": "^8.18.0",
-    "zod": "^3.24.1"
+    "zod": "^3.24.1",
+    "pdf-lib": "^1.17.1",
+    "archiver": "^7.0.1"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.8",
@@ -48,6 +50,7 @@
     "@types/qrcode": "1.5.5",
     "@types/ws": "^8.5.13",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "@types/archiver": "^6.0.3"
   }
 }

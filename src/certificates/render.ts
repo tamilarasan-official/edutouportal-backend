@@ -1,0 +1,162 @@
+import { degrees, PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib'
+
+/**
+ * Certificate rendering with pdf-lib.
+ *
+ * A template is either an image (PNG/JPG) or a PDF. Placeholders are stored as
+ * fractions of the page (0..1) so they survive any resolution: xPct/yPct are the
+ * top-left origin the admin editor uses, sizePct is the font height as a fraction
+ * of the page height. We draw participant text onto the template and return PDF
+ * bytes. A revoked certificate is drawn with a translucent "REVOKED" stamp.
+ */
+
+export type PlaceholderField = 'name' | 'program' | 'program_date' | 'certificate_id' | 'issue_date'
+
+export interface Placeholder {
+  field: PlaceholderField
+  xPct: number
+  yPct: number
+  sizePct: number
+  align: 'left' | 'center' | 'right'
+  color: string // #rrggbb
+  bold: boolean
+}
+
+export interface CertificateValues {
+  name: string
+  program: string
+  program_date: string
+  certificate_id: string
+  issue_date: string
+}
+
+export interface RenderInput {
+  template: { bytes: Buffer; type: 'image' | 'pdf' }
+  placeholders: Placeholder[]
+  values: CertificateValues
+  revoked?: boolean
+}
+
+function hexToRgb(hex: string) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
+  if (!m) return rgb(0.1, 0.1, 0.1)
+  const n = parseInt(m[1]!, 16)
+  return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255)
+}
+
+/** Keep text on one line within the page by shrinking the size if needed. */
+function fitSize(font: PDFFont, textStr: string, size: number, maxWidth: number): number {
+  let s = size
+  while (s > 6 && font.widthOfTextAtSize(textStr, s) > maxWidth) s -= 1
+  return s
+}
+
+async function basePage(doc: PDFDocument, template: RenderInput['template']): Promise<PDFPage> {
+  if (template.type === 'pdf') {
+    const src = await PDFDocument.load(template.bytes)
+    const copied = (await doc.copyPages(src, [0]))[0]
+    if (!copied) throw new Error('The template PDF has no pages.')
+    doc.addPage(copied)
+    return copied
+  }
+  // Image template: full-bleed on a page the size of the image.
+  const img = isPng(template.bytes) ? await doc.embedPng(template.bytes) : await doc.embedJpg(template.bytes)
+  const page = doc.addPage([img.width, img.height])
+  page.drawImage(img, { x: 0, y: 0, width: img.width, height: img.height })
+  return page
+}
+
+function isPng(b: Buffer): boolean {
+  return b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+}
+
+export function isPdfBytes(b: Buffer): boolean {
+  return b.length > 4 && b.subarray(0, 5).toString('latin1') === '%PDF-'
+}
+
+/** The type and page/pixel size of an uploaded template, for the placeholder editor. */
+export async function measureTemplate(bytes: Buffer): Promise<{ type: 'image' | 'pdf'; width: number; height: number }> {
+  if (isPdfBytes(bytes)) {
+    const doc = await PDFDocument.load(bytes)
+    const { width, height } = doc.getPage(0).getSize()
+    return { type: 'pdf', width, height }
+  }
+  const doc = await PDFDocument.create()
+  const img = isPng(bytes) ? await doc.embedPng(bytes) : await doc.embedJpg(bytes)
+  return { type: 'image', width: img.width, height: img.height }
+}
+
+export async function renderCertificate(input: RenderInput): Promise<Uint8Array> {
+  const doc = await PDFDocument.create()
+  const page = await basePage(doc, input.template)
+  const regular = await doc.embedFont(StandardFonts.Helvetica)
+  const bold = await doc.embedFont(StandardFonts.HelveticaBold)
+  const { width: W, height: H } = page.getSize()
+
+  for (const p of input.placeholders) {
+    const value = (input.values[p.field] ?? '').toString().trim()
+    if (!value) continue
+    const font = p.bold ? bold : regular
+    let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
+    const margin = 0.04 * W
+    size = fitSize(font, value, size, W - 2 * margin)
+    const textWidth = font.widthOfTextAtSize(value, size)
+    const x0 = (p.xPct || 0) * W
+    const x = p.align === 'center' ? x0 - textWidth / 2 : p.align === 'right' ? x0 - textWidth : x0
+    // Editor y is from the top; pdf-lib y is from the bottom, and text draws from its baseline.
+    const y = H - (p.yPct || 0) * H - size
+    page.drawText(value, { x, y, size, font, color: hexToRgb(p.color || '#111111') })
+  }
+
+  if (input.revoked) {
+    const stamp = await doc.embedFont(StandardFonts.HelveticaBold)
+    const size = Math.round(0.14 * Math.min(W, H))
+    const text = 'REVOKED'
+    const tw = stamp.widthOfTextAtSize(text, size)
+    page.drawText(text, {
+      x: W / 2 - (tw / 2) * Math.cos(Math.PI / 6),
+      y: H / 2 - (tw / 2) * Math.sin(Math.PI / 6),
+      size,
+      font: stamp,
+      color: rgb(0.8, 0.1, 0.1),
+      opacity: 0.35,
+      rotate: degrees(30),
+    })
+  }
+
+  return doc.save()
+}
+
+/** Overlay a translucent REVOKED stamp onto an already-generated certificate PDF. */
+export async function stampRevoked(pdfBytes: Buffer): Promise<Uint8Array> {
+  const doc = await PDFDocument.load(pdfBytes)
+  const page = doc.getPage(0)
+  const { width: W, height: H } = page.getSize()
+  const font = await doc.embedFont(StandardFonts.HelveticaBold)
+  const size = Math.round(0.14 * Math.min(W, H))
+  const text = 'REVOKED'
+  const tw = font.widthOfTextAtSize(text, size)
+  page.drawText(text, {
+    x: W / 2 - (tw / 2) * Math.cos(Math.PI / 6),
+    y: H / 2 - (tw / 2) * Math.sin(Math.PI / 6),
+    size,
+    font,
+    color: rgb(0.8, 0.1, 0.1),
+    opacity: 0.35,
+    rotate: degrees(30),
+  })
+  return doc.save()
+}
+
+/** A plain fallback template (used when none is chosen), so generation always works. */
+export async function blankTemplate(title = 'Certificate'): Promise<{ bytes: Buffer; type: 'pdf' }> {
+  const doc = await PDFDocument.create()
+  const page = doc.addPage([842, 595]) // A4 landscape, points
+  page.drawRectangle({ x: 0, y: 0, width: 842, height: 595, color: rgb(1, 1, 1) })
+  page.drawRectangle({ x: 20, y: 20, width: 802, height: 555, borderColor: rgb(0.9, 0.37, 0), borderWidth: 3 })
+  const font = await doc.embedFont(StandardFonts.HelveticaBold)
+  const tw = font.widthOfTextAtSize(title, 34)
+  page.drawText(title, { x: 421 - tw / 2, y: 470, size: 34, font, color: rgb(0.1, 0.1, 0.1) })
+  const bytes = await doc.save()
+  return { bytes: Buffer.from(bytes), type: 'pdf' }
+}

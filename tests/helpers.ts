@@ -64,7 +64,7 @@ export async function truncateAll(): Promise<void> {
       session_feedback_responses, feedback_sessions, feedback,
       mentor_assignments, points_history, leaderboard,
       learn_page, learn_registrations,
-      certificates, whatsapp_outbox, whatsapp_auth, email_outbox, enrolments, cms_programmes, cms_categories, cms_settings,
+      cert_audit_log, cert_batches, cert_templates, cert_id_formats, certificates, whatsapp_outbox, whatsapp_auth, email_outbox, enrolments, cms_programmes, cms_categories, cms_settings,
       profiles, oauth_identities, refresh_tokens, one_time_tokens, users
     RESTART IDENTITY CASCADE
   `)
@@ -84,7 +84,7 @@ export class Client {
 
   constructor(private readonly base: string) {}
 
-  private cookieHeader(): string {
+  cookieHeader(): string {
     return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
   }
 
