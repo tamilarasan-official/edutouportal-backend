@@ -151,6 +151,27 @@ describe('certificate generation', () => {
     assert.match(sent[0]!.subject, /First Principles Workshop/)
   })
 
+  it('breaks down counts per course for insights', async () => {
+    const admin = await createUser(base, 'admin')
+    const mk = (id: string, course: string) => admin.client.request('POST', '/api/cms/admin/certificates', { certificateId: id, name: id, courseName: course })
+    const a1 = (await mk('EDU-A1', 'Workshop A')).body.data
+    await mk('EDU-A2', 'Workshop A')
+    await mk('EDU-B1', 'Workshop B')
+    // Generate + publish A1, revoke A2, check A1 twice on the public verify route.
+    await admin.client.request('POST', `/api/cms/admin/certificates/${a1.id}/generate`, {})
+    await admin.client.request('PUT', `/api/cms/admin/certificates/${a1.id}`, { published: true })
+    const a2 = (await admin.client.get('/api/cms/admin/certificates?q=EDU-A2')).body.data[0]
+    await admin.client.request('PUT', `/api/cms/admin/certificates/${a2.id}`, { status: 'revoked' })
+    await fetch(`${base}/api/cms/certificates/EDU-A1`)
+    await fetch(`${base}/api/cms/certificates/EDU-A1`)
+
+    const insights = (await admin.client.get('/api/cms/admin/certificates/insights')).body.data as Array<Record<string, number | string>>
+    const A = insights.find((r) => r.course === 'Workshop A')!
+    const B = insights.find((r) => r.course === 'Workshop B')!
+    assert.deepEqual([A.total, A.generated, A.published, A.revoked, A.valid, A.verifications, A.checked], [2, 1, 1, 1, 1, 2, 1])
+    assert.equal(B.total, 1)
+  })
+
   it('bulk-zips generated certificates and keeps it all admin-only', async () => {
     const admin = await createUser(base, 'admin')
     const cert = await addCert(admin)

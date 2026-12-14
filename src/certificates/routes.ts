@@ -1161,6 +1161,69 @@ certificatesRouter.get(
   })
 )
 
+/**
+ * Per-course breakdown: one row per course/webinar with the full counts, so the
+ * admin can pick a course and see exactly how many certificates were generated,
+ * published, revoked, still valid, emailed, and how many times each was checked.
+ */
+certificatesRouter.get(
+  '/admin/certificates/insights',
+  admin,
+  wrap(async (_req, res) => {
+    const rows = await query<{
+      course: string
+      code: string
+      total: number
+      valid: number
+      revoked: number
+      generated: number
+      published: number
+      emailed: number
+      emails_pending: number
+      emails_failed: number
+      verifications: number
+      checked: number
+      last_issued: string | null
+    }>(
+      `SELECT
+         COALESCE(NULLIF(course_name, ''), NULLIF(course_code, ''), 'Unspecified') AS course,
+         COALESCE(mode() WITHIN GROUP (ORDER BY NULLIF(course_code, '')), '') AS code,
+         count(*)::int AS total,
+         count(*) FILTER (WHERE status = 'valid')::int AS valid,
+         count(*) FILTER (WHERE status = 'revoked')::int AS revoked,
+         count(*) FILTER (WHERE file_status = 'generated')::int AS generated,
+         count(*) FILTER (WHERE published)::int AS published,
+         count(*) FILTER (WHERE email_status = 'sent')::int AS emailed,
+         count(*) FILTER (WHERE email_status = 'pending')::int AS emails_pending,
+         count(*) FILTER (WHERE email_status = 'failed')::int AS emails_failed,
+         coalesce(sum(verify_count), 0)::int AS verifications,
+         count(*) FILTER (WHERE verify_count > 0)::int AS checked,
+         to_char(max(issued_on), 'YYYY-MM-DD') AS last_issued
+       FROM certificates
+       GROUP BY COALESCE(NULLIF(course_name, ''), NULLIF(course_code, ''), 'Unspecified')
+       ORDER BY count(*) DESC, course`
+    )
+    res.json({
+      data: rows.map((r) => ({
+        course: r.course,
+        code: r.code,
+        total: r.total,
+        valid: r.valid,
+        revoked: r.revoked,
+        generated: r.generated,
+        notGenerated: r.total - r.generated,
+        published: r.published,
+        emailed: r.emailed,
+        emailsPending: r.emails_pending,
+        emailsFailed: r.emails_failed,
+        verifications: r.verifications,
+        checked: r.checked,
+        lastIssued: r.last_issued,
+      })),
+    })
+  })
+)
+
 // --- public magic link -----------------------------------------------------
 
 certificatesRouter.get(
