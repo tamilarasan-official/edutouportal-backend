@@ -22,6 +22,11 @@ export interface Placeholder {
   bold: boolean
   /** Shrink the text to fit the certificate width if it is too long (default true). */
   fit?: boolean
+  /** Paint a solid box behind the text first, to hide placeholder text baked into the template. */
+  cover?: boolean
+  coverColor?: string // #rrggbb, usually the certificate background
+  /** Extra cover width as a fraction of the certificate width, to hide a wider baked-in label. */
+  coverPad?: number
 }
 
 export interface CertificateValues {
@@ -109,7 +114,14 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
     // (xPct, yPct) is the VISUAL CENTRE of the text, matching the admin editor:
     // horizontally anchored by `align`, vertically centred on the point. pdf-lib's
     // y is the baseline (from the bottom), and the cap centre sits ~0.35*size above it.
-    const y = H - (p.yPct || 0) * H - 0.35 * size
+    const centreY = H - (p.yPct || 0) * H
+    // Hide placeholder text baked into the template with a solid box, then print on top.
+    if (p.cover) {
+      const cw = textWidth + 0.6 * size + Math.max(0, p.coverPad || 0) * W
+      const ch = 1.8 * size
+      page.drawRectangle({ x: x + textWidth / 2 - cw / 2, y: centreY - ch / 2, width: cw, height: ch, color: hexToRgb(p.coverColor || '#000000') })
+    }
+    const y = centreY - 0.35 * size
     page.drawText(value, { x, y, size, font, color: hexToRgb(p.color || '#111111') })
   }
 
