@@ -900,9 +900,13 @@ certificatesRouter.post(
       detected = await detectPlaceholders(Buffer.from(bytes))
     } catch (err) {
       console.error('[certificates] auto-mapping failed', err)
+      if (err instanceof Error && err.message === 'POPPLER_MISSING') {
+        res.status(500).json({ error: { message: 'The server can’t read PDFs — the poppler tools (pdftotext) are not installed in this backend build. Redeploy the backend with poppler-utils.', code: 'POPPLER_MISSING' } })
+        return
+      }
     }
     if (!detected) {
-      res.status(422).json({ error: { message: 'No placeholders found in this template. It may be an image with no text, or use unusual labels. Place the fields by hand.', code: 'NO_MARKERS' } })
+      res.status(422).json({ error: { message: 'No text labels were found in this PDF. It was likely exported as an image — in Canva use Share → Download → PDF Standard (not an image), so the words NAME / Certificate ID: stay as real text, then re-upload.', code: 'NO_MARKERS' } })
       return
     }
     const r = await queryOne<TemplateRow>(

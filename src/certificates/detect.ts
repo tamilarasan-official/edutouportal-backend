@@ -77,7 +77,13 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
     }
 
     return placeholders.length ? placeholders : null
-  } catch {
+  } catch (err) {
+    // The poppler tools (pdftotext/pdftoppm) aren't installed in this environment.
+    // Surface that distinctly so the caller can report it, instead of looking like
+    // a template with no text layer.
+    if (err && typeof err === 'object' && (err as { code?: string }).code === 'ENOENT') {
+      throw new Error('POPPLER_MISSING')
+    }
     return null
   } finally {
     if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {})
