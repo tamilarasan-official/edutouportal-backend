@@ -170,15 +170,26 @@ function findLabeledValue(words: Word[], label: string[]): LabeledHit | null {
   return null
 }
 
+// pdftotext word boxes span the font's ascender→descender (its em height), NOT
+// the cap height. Measured for Montserrat: box height = 1.219 × font size. So the
+// font size is box height / 1.219 — dividing by a cap-height ratio (0.72) drew
+// every field ~1.7× too big. MAP_VERSION marks mappings made with this fix so
+// older (inflated) ones are re-mapped automatically.
+export const MAP_VERSION = 2
+function em(hasMontserrat: boolean): number {
+  return hasMontserrat ? 1.219 : 1.16
+}
+
 function buildName(w: Word, W: number, H: number, raster: Raster, hasMontserrat: boolean): Placeholder {
   const capH = w.yMax - w.yMin
   const colour = sampleInk(raster, w.xMin, w.yMin, w.xMax, w.yMax)
   const bg = sampleBg(raster, (w.xMin + w.xMax) / 2, (w.yMin + w.yMax) / 2, capH)
   return {
     field: 'name',
+    v: MAP_VERSION,
     xPct: w.xMin / W,
     yPct: (w.yMin + w.yMax) / 2 / H,
-    sizePct: capH / 0.72 / H,
+    sizePct: capH / em(hasMontserrat) / H,
     align: 'left',
     color: colour,
     bold: true,
@@ -200,9 +211,10 @@ function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: num
   const h = sharedH && sharedH > 0 ? sharedH : hit.height
   return {
     field,
+    v: MAP_VERSION,
     xPct: hit.valueXMin / W,
     yPct: hit.centreY / H,
-    sizePct: h / 0.72 / H,
+    sizePct: h / em(hasMontserrat) / H,
     align: 'left',
     color: colour,
     bold: false,
@@ -274,9 +286,10 @@ function buildBody(b: BodyBox, W: number, H: number, raster: Raster, hasMontserr
   const bg = sampleBg(raster, (b.xMin + b.xMax) / 2, (b.yMin + b.yMax) / 2, b.medH)
   return {
     field: 'description',
+    v: MAP_VERSION,
     xPct: b.xMin / W,
     yPct: b.yMin / H,
-    sizePct: b.medH / 0.72 / H,
+    sizePct: b.medH / em(hasMontserrat) / H,
     align: 'left',
     color: colour,
     bold: false,

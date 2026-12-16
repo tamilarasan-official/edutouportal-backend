@@ -16,7 +16,7 @@ import { queueCertificateEmail, processOutbox } from '../notify/outbox.js'
 import { certificateEmail } from '../notify/templates.js'
 import { buildId, FORMAT_COLUMNS, formatInput, formatPatch, listFormats, nextCertificateId, previewCertificateId, toFormat, type FormatRow } from './ids.js'
 import { blankTemplate, measureTemplate, renderCertificate, stampRevoked, type Placeholder } from './render.js'
-import { detectPlaceholders } from './detect.js'
+import { detectPlaceholders, MAP_VERSION } from './detect.js'
 import { certPdfKey, deleteCertFile, downloadToken, getCertFile, putCertFile, templateKey } from './store.js'
 
 /** Record an admin action against a certificate, for the audit trail. */
@@ -798,6 +798,7 @@ const placeholderSchema = z.object({
   coverW: z.number().min(0).max(1).default(0),
   multiline: z.boolean().optional(),
   boxW: z.number().min(0).max(1).optional(),
+  v: z.number().optional(),
 })
 
 // --- templates -------------------------------------------------------------
@@ -1062,6 +1063,8 @@ const AUTO_FIELDS = new Set<Placeholder['field']>(['name', 'certificate_id', 'co
 function needsRemap(placeholders: Placeholder[] | null | undefined): boolean {
   if (!placeholders || placeholders.length === 0) return true
   if (placeholders.some((p) => !AUTO_FIELDS.has(p.field))) return true
+  // Mapped by an older build (before the size fix): re-map with the current detector.
+  if (placeholders.some((p) => (p.v ?? 0) < MAP_VERSION)) return true
   const name = placeholders.find((p) => p.field === 'name')
   if (name && !((name.coverW ?? 0) > 0)) return true
   // Footer values (Certificate ID, Course Code, dates) must match: an older build

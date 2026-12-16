@@ -55,6 +55,8 @@ export interface Placeholder {
    * the text block, the value wraps to boxW, and `**bold**` markup is honoured.
    */
   multiline?: boolean
+  /** Auto-mapping version that produced this placeholder. */
+  v?: number
   /** Wrap width as a fraction of page width, for a multiline paragraph. */
   boxW?: number
 }
@@ -135,7 +137,8 @@ function wrapParagraph(text: string, maxWidth: number, size: number, regular: PD
 
 function drawParagraphLines(page: PDFPage, lines: ParagraphTok[][], o: { x: number; top: number; size: number; lineGap: number; regular: PDFFont; bold: PDFFont; color: ReturnType<typeof hexToRgb> }): void {
   const spaceW = (f: PDFFont) => f.widthOfTextAtSize(' ', o.size)
-  let baseline = o.top - o.size * 0.8
+  // `top` is the top of the em box; the baseline is one ascender (~0.97 em) below.
+  let baseline = o.top - o.size * 0.97
   for (const line of lines) {
     let x = o.x
     for (let i = 0; i < line.length; i++) {
@@ -274,9 +277,10 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
     }
 
     const font = pickFont(p)
-    let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
+    // Unrounded so values match the template's own text size exactly.
+    let size = Math.max(6, (p.sizePct || 0.04) * H)
     // The name can be scaled per generation (it's often baked very large).
-    if (p.field === 'name' && input.nameScale && input.nameScale > 0) size = Math.max(6, Math.round(size * input.nameScale))
+    if (p.field === 'name' && input.nameScale && input.nameScale > 0) size = Math.max(6, size * input.nameScale)
     const margin = 0.04 * W
     const x0 = mb.x + (p.xPct || 0) * W
     // Space the text actually has, measured from its anchor toward the nearer edge,
