@@ -73,7 +73,7 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
       ['issue_date', ['issued']],
     ] as [PlaceholderField, string[]][]) {
       const hit = findLabeledValue(real, label)
-      if (hit) placeholders.push(buildFooter(field, hit, W, H, raster))
+      if (hit) placeholders.push(buildFooter(field, hit, W, H, raster, hasMontserrat))
     }
 
     return placeholders.length ? placeholders : null
@@ -174,7 +174,7 @@ function buildName(w: Word, W: number, H: number, raster: Raster, hasMontserrat:
   }
 }
 
-function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: number, raster: Raster): Placeholder {
+function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: number, raster: Raster, hasMontserrat: boolean): Placeholder {
   const colour = hit.hasValue
     ? sampleInk(raster, hit.valueXMin, hit.centreY - hit.height / 2, hit.valueXMax, hit.centreY + hit.height / 2)
     : '#f2f2f2'
@@ -187,7 +187,9 @@ function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: num
     align: 'left',
     color: colour,
     bold: false,
-    font: 'helvetica',
+    // Match the template's own typeface (its label uses it), so the value isn't
+    // drawn in a different font from the baked "Certificate ID:" / "Course Code:".
+    font: hasMontserrat ? 'montserrat' : 'helvetica',
     fit: false,
     cover: hit.hasValue,
     coverColor: bg,
