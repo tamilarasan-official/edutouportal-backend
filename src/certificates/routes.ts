@@ -786,10 +786,12 @@ const placeholderSchema = z.object({
   align: z.enum(['left', 'center', 'right']).default('center'),
   color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).default('#111111'),
   bold: z.boolean().default(false),
+  font: z.enum(['helvetica', 'montserrat']).default('helvetica'),
   fit: z.boolean().default(true),
   cover: z.boolean().default(false),
   coverColor: z.string().regex(/^#?[0-9a-fA-F]{6}$/).default('#000000'),
   coverPad: z.number().min(0).max(0.5).default(0),
+  coverH: z.number().min(0).max(0.5).default(0),
 })
 
 // --- templates -------------------------------------------------------------

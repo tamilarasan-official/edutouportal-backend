@@ -1,4 +1,16 @@
 import { degrees, PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } from 'pdf-lib'
+import fontkit from '@pdf-lib/fontkit'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+
+// Montserrat (the font used in the Edutou certificate templates) is shipped with the
+// build so generated certificates can match the template's typeface, not just Helvetica.
+const FONT_DIR = join(dirname(fileURLToPath(import.meta.url)), 'fonts')
+const montserratBytes = {
+  bold: () => readFileSync(join(FONT_DIR, 'Montserrat-Bold.ttf')),
+  regular: () => readFileSync(join(FONT_DIR, 'Montserrat-Regular.ttf')),
+}
 
 /**
  * Certificate rendering with pdf-lib.
@@ -20,6 +32,8 @@ export interface Placeholder {
   align: 'left' | 'center' | 'right'
   color: string // #rrggbb
   bold: boolean
+  /** Typeface. 'montserrat' matches the Edutou template; default 'helvetica'. */
+  font?: 'helvetica' | 'montserrat'
   /** Shrink the text to fit the certificate width if it is too long (default true). */
   fit?: boolean
   /** Paint a solid box behind the text first, to hide placeholder text baked into the template. */
@@ -27,6 +41,8 @@ export interface Placeholder {
   coverColor?: string // #rrggbb, usually the certificate background
   /** Extra cover width as a fraction of the certificate width, to hide a wider baked-in label. */
   coverPad?: number
+  /** Cover box height as a fraction of page height. 0/undefined = auto from the text size. */
+  coverH?: number
 }
 
 export interface CertificateValues {
@@ -99,26 +115,47 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
   const page = await basePage(doc, input.template)
   const regular = await doc.embedFont(StandardFonts.Helvetica)
   const bold = await doc.embedFont(StandardFonts.HelveticaBold)
+
+  // Embed Montserrat only when a placeholder asks for it (keeps output small otherwise).
+  let montBold: PDFFont | undefined
+  let montRegular: PDFFont | undefined
+  if (input.placeholders.some((p) => p.font === 'montserrat')) {
+    doc.registerFontkit(fontkit)
+    montBold = await doc.embedFont(montserratBytes.bold(), { subset: true })
+    montRegular = await doc.embedFont(montserratBytes.regular(), { subset: true })
+  }
+  const pickFont = (p: Placeholder): PDFFont => {
+    if (p.font === 'montserrat' && montBold && montRegular) return p.bold ? montBold : montRegular
+    return p.bold ? bold : regular
+  }
+
   const { width: W, height: H } = page.getSize()
+  // The page's coordinate origin is the MediaBox lower-left, which is not always (0,0)
+  // (Canva PDFs offset it). Add that offset so fractions map to the VISIBLE page.
+  const mb = page.getMediaBox()
 
   for (const p of input.placeholders) {
     const value = (input.values[p.field] ?? '').toString().trim()
     if (!value) continue
-    const font = p.bold ? bold : regular
+    const font = pickFont(p)
     let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
     const margin = 0.04 * W
-    if (p.fit !== false) size = fitSize(font, value, size, W - 2 * margin)
+    const x0 = mb.x + (p.xPct || 0) * W
+    // Space the text actually has, measured from its anchor toward the nearer edge,
+    // so a long left-/right-anchored value shrinks instead of running off the page.
+    const avail =
+      p.align === 'left' ? W - x0 - margin : p.align === 'right' ? x0 - margin : 2 * Math.min(x0, W - x0) - margin
+    if (p.fit !== false) size = fitSize(font, value, size, Math.max(10, avail))
     const textWidth = font.widthOfTextAtSize(value, size)
-    const x0 = (p.xPct || 0) * W
     const x = p.align === 'center' ? x0 - textWidth / 2 : p.align === 'right' ? x0 - textWidth : x0
     // (xPct, yPct) is the VISUAL CENTRE of the text, matching the admin editor:
     // horizontally anchored by `align`, vertically centred on the point. pdf-lib's
     // y is the baseline (from the bottom), and the cap centre sits ~0.35*size above it.
-    const centreY = H - (p.yPct || 0) * H
+    const centreY = mb.y + H - (p.yPct || 0) * H
     // Hide placeholder text baked into the template with a solid box, then print on top.
     if (p.cover) {
       const cw = textWidth + 0.6 * size + Math.max(0, p.coverPad || 0) * W
-      const ch = 1.8 * size
+      const ch = p.coverH && p.coverH > 0 ? p.coverH * H : 1.4 * size
       page.drawRectangle({ x: x + textWidth / 2 - cw / 2, y: centreY - ch / 2, width: cw, height: ch, color: hexToRgb(p.coverColor || '#000000') })
     }
     const y = centreY - 0.35 * size
