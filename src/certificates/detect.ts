@@ -67,6 +67,7 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
     if (name) placeholders.push(buildName(name, W, H, raster, hasMontserrat))
 
     let footerTop = H
+    const footerHits: [PlaceholderField, LabeledHit][] = []
     for (const [field, label] of [
       ['certificate_id', ['certificate', 'id']],
       ['course_code', ['course', 'code']],
@@ -75,9 +76,16 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
     ] as [PlaceholderField, string[]][]) {
       const hit = findLabeledValue(real, label)
       if (hit) {
-        placeholders.push(buildFooter(field, hit, W, H, raster, hasMontserrat))
+        footerHits.push([field, hit])
         footerTop = Math.min(footerTop, hit.centreY - hit.height)
       }
+    }
+    // One shared text height for every footer value, so Certificate ID and Course
+    // Code (and the dates) are drawn at the same size in the same template font.
+    const footerHeights = footerHits.map(([, h]) => h.height).sort((a, b) => a - b)
+    const footerH = footerHeights.length ? footerHeights[Math.floor(footerHeights.length / 2)]! : 0
+    for (const [field, hit] of footerHits) {
+      placeholders.push(buildFooter(field, hit, W, H, raster, hasMontserrat, footerH))
     }
 
     // The body paragraph (editable per course): the contiguous block of lines
@@ -184,16 +192,17 @@ function buildName(w: Word, W: number, H: number, raster: Raster, hasMontserrat:
   }
 }
 
-function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: number, raster: Raster, hasMontserrat: boolean): Placeholder {
+function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: number, raster: Raster, hasMontserrat: boolean, sharedH?: number): Placeholder {
   const colour = hit.hasValue
     ? sampleInk(raster, hit.valueXMin, hit.centreY - hit.height / 2, hit.valueXMax, hit.centreY + hit.height / 2)
     : '#f2f2f2'
   const bg = sampleBg(raster, (hit.valueXMin + hit.valueXMax) / 2, hit.centreY, hit.height)
+  const h = sharedH && sharedH > 0 ? sharedH : hit.height
   return {
     field,
     xPct: hit.valueXMin / W,
     yPct: hit.centreY / H,
-    sizePct: hit.height / 0.72 / H,
+    sizePct: h / 0.72 / H,
     align: 'left',
     color: colour,
     bold: false,
