@@ -133,6 +133,7 @@ interface Row {
   certificate_id: string
   holder_name: string
   description: string | null
+  name_scale: number | null
   course_code: string
   course_name: string
   issued_on: string | null
@@ -150,7 +151,7 @@ interface Row {
   updated_at: Date
 }
 
-const COLUMNS = `id, certificate_id, holder_name, description, course_code, course_name, to_char(issued_on, 'YYYY-MM-DD') AS issued_on,
+const COLUMNS = `id, certificate_id, holder_name, description, name_scale, course_code, course_name, to_char(issued_on, 'YYYY-MM-DD') AS issued_on,
   status, program_type, participant_email, to_char(program_date, 'YYYY-MM-DD') AS program_date, template_id,
   file_status, published, email_status, verify_count, last_verified_at, created_at, updated_at`
 
@@ -1111,14 +1112,14 @@ async function templateInput(templateId: string | null): Promise<{ bytes: Buffer
   return { bytes: blank.bytes, type: blank.type, placeholders, templateId: null }
 }
 
-async function generateOne(cert: Row, templateId: string | null, nameScale?: number): Promise<Row> {
+async function generateOne(cert: Row, templateId: string | null): Promise<Row> {
   const t = await templateInput(templateId)
   const pdf = await renderCertificate({
     template: { bytes: t.bytes, type: t.type },
     placeholders: t.placeholders,
     values: certValues(cert),
     revoked: false,
-    nameScale,
+    nameScale: cert.name_scale && cert.name_scale > 0 ? cert.name_scale : undefined,
   })
   const key = certPdfKey(cert.id)
   await putCertFile(key, Buffer.from(pdf), 'application/pdf')
@@ -1162,7 +1163,12 @@ certificatesRouter.get(
     }
     const templateId = typeof req.query.templateId === 'string' && /^[0-9a-f-]{36}$/i.test(req.query.templateId) ? req.query.templateId : null
     const t = await templateInput(templateId)
-    const pdf = await renderCertificate({ template: { bytes: t.bytes, type: t.type }, placeholders: t.placeholders, values: certValues(cert) })
+    const pdf = await renderCertificate({
+      template: { bytes: t.bytes, type: t.type },
+      placeholders: t.placeholders,
+      values: certValues(cert),
+      nameScale: cert.name_scale && cert.name_scale > 0 ? cert.name_scale : undefined,
+    })
     res.setHeader('Content-Type', 'application/pdf')
     res.setHeader('Content-Disposition', `inline; filename="preview-${cert.certificate_id}.pdf"`)
     res.setHeader('Cache-Control', 'no-store')
@@ -1364,16 +1370,16 @@ certificatesRouter.post(
       }
       try {
         const r = await queryOne<Row>(
-          `INSERT INTO certificates (certificate_id, holder_name, participant_email, description, course_code, course_name, issued_on, program_date, template_id, program_type)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::date, $8::date, $9, $10)
+          `INSERT INTO certificates (certificate_id, holder_name, participant_email, description, name_scale, course_code, course_name, issued_on, program_date, template_id, program_type)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::date, $9::date, $10, $11)
            ON CONFLICT (certificate_id) DO NOTHING RETURNING ${COLUMNS}`,
-          [certId, p.name.trim(), p.email.trim().toLowerCase(), description || null, courseCode, courseName, issued, pdate, templateId, useFormat ? d.programType : null]
+          [certId, p.name.trim(), p.email.trim().toLowerCase(), description || null, d.nameScale, courseCode, courseName, issued, pdate, templateId, useFormat ? d.programType : null]
         )
         if (!r) {
           errors.push(`${certId}: already exists`)
           continue
         }
-        await generateOne(r, templateId, d.nameScale)
+        await generateOne(r, templateId)
         generated++
       } catch (err) {
         errors.push(`${p.name}: ${err instanceof Error ? err.message : 'failed'}`)
