@@ -940,7 +940,22 @@ certificatesRouter.post(
       res.status(404).json({ error: { message: 'Template file missing', code: 'NOT_FOUND' } })
       return
     }
-    const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders: parsed.data.placeholders ?? t.placeholders, values: SAMPLE_VALUES })
+    // Preview the real placements: when none are being edited and the stored ones
+    // are missing or stale, re-map the PDF now (and save) so the preview matches
+    // what generation will produce.
+    let placeholders = parsed.data.placeholders ?? t.placeholders
+    if (!parsed.data.placeholders && t.file_type === 'pdf' && needsRemap(placeholders)) {
+      try {
+        const detected = await detectPlaceholders(Buffer.from(bytes))
+        if (detected && detected.length) {
+          placeholders = detected
+          await query(`UPDATE cert_templates SET placeholders = $2::jsonb, updated_at = now() WHERE id = $1`, [t.id, JSON.stringify(detected)])
+        }
+      } catch (err) {
+        console.error('[certificates] auto-map on preview failed', err)
+      }
+    }
+    const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders, values: SAMPLE_VALUES })
     res.setHeader('Content-Type', 'application/pdf')
     res.setHeader('Cache-Control', 'no-store')
     res.send(Buffer.from(pdf))
@@ -1016,6 +1031,23 @@ function formatNiceDate(iso: string): string {
   return `${d} ${months[(m ?? 1) - 1]} ${y}`
 }
 
+// Fields the current automatic mapping produces from a PDF's text layer.
+const AUTO_FIELDS = new Set<Placeholder['field']>(['name', 'certificate_id', 'course_code'])
+
+/**
+ * Do a PDF template's stored placeholders need re-mapping? True when they are
+ * empty, or were produced by an older build: any field the current detector never
+ * makes (e.g. `program` drawn over the paragraph), or a name placeholder without
+ * the cover width that hides the baked "NAME" in full. Fresh auto-mapped sets pass.
+ */
+function needsRemap(placeholders: Placeholder[] | null | undefined): boolean {
+  if (!placeholders || placeholders.length === 0) return true
+  if (placeholders.some((p) => !AUTO_FIELDS.has(p.field))) return true
+  const name = placeholders.find((p) => p.field === 'name')
+  if (name && !((name.coverW ?? 0) > 0)) return true
+  return false
+}
+
 async function templateInput(templateId: string | null): Promise<{ bytes: Buffer; type: 'image' | 'pdf'; placeholders: Placeholder[]; templateId: string | null }> {
   if (templateId) {
     const t = await queryOne<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates WHERE id = $1`, [templateId])
@@ -1023,10 +1055,12 @@ async function templateInput(templateId: string | null): Promise<{ bytes: Buffer
       const bytes = await getCertFile(t.file_key)
       if (bytes) {
         let placeholders = t.placeholders
-        // Self-heal: a PDF template with no fields (e.g. uploaded before automatic
-        // mapping existed) is mapped now, on first use, and the result saved — so
-        // the baked "NAME"/ID is covered and replaced without a manual re-upload.
-        if (t.file_type === 'pdf' && (!placeholders || placeholders.length === 0)) {
+        // Self-heal: a PDF template whose fields are missing or were mapped by an
+        // older build (stale — e.g. a `program` field over the paragraph, or a name
+        // without the cover-width that hides the baked "NAME") is re-mapped now, on
+        // first use, and the result saved — so certificates come out right without a
+        // manual re-upload. Fresh auto-mapped placeholders are left untouched.
+        if (t.file_type === 'pdf' && needsRemap(placeholders)) {
           try {
             const detected = await detectPlaceholders(Buffer.from(bytes))
             if (detected && detected.length) {
