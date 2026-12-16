@@ -16,6 +16,7 @@ import { queueCertificateEmail, processOutbox } from '../notify/outbox.js'
 import { certificateEmail } from '../notify/templates.js'
 import { buildId, FORMAT_COLUMNS, formatInput, formatPatch, listFormats, nextCertificateId, previewCertificateId, toFormat, type FormatRow } from './ids.js'
 import { blankTemplate, measureTemplate, renderCertificate, stampRevoked, type Placeholder } from './render.js'
+import { detectPlaceholders } from './detect.js'
 import { certPdfKey, deleteCertFile, downloadToken, getCertFile, putCertFile, templateKey } from './store.js'
 
 /** Record an admin action against a certificate, for the audit trail. */
@@ -829,12 +830,27 @@ certificatesRouter.post(
     const ext = file.mimetype === 'application/pdf' ? 'pdf' : file.mimetype === 'image/png' ? 'png' : 'jpg'
     const key = templateKey(id, ext)
     await putCertFile(key, file.buffer, file.mimetype)
+
+    // Automatic field mapping: a text PDF keeps its placeholder words ("NAME",
+    // "Certificate ID:", "Course Code:") as real text, so we read their
+    // positions, sample the design's own colours, and build the field layout on
+    // upload — no manual placement. Null (image template, or no markers) leaves
+    // the layout empty so the admin can place fields in the fallback editor.
+    let detected: Placeholder[] | null = null
+    if (info.type === 'pdf') {
+      try {
+        detected = await detectPlaceholders(file.buffer)
+      } catch (err) {
+        console.error('[certificates] auto-mapping failed', err)
+      }
+    }
+
     const r = await queryOne<TemplateRow>(
-      `INSERT INTO cert_templates (id, name, program_type, file_key, file_type, width, height)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${TEMPLATE_COLUMNS}`,
-      [id, name, programType, key, info.type, info.width, info.height]
+      `INSERT INTO cert_templates (id, name, program_type, file_key, file_type, width, height, placeholders)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb) RETURNING ${TEMPLATE_COLUMNS}`,
+      [id, name, programType, key, info.type, info.width, info.height, JSON.stringify(detected ?? [])]
     )
-    res.status(201).json({ data: toTemplate(r!) })
+    res.status(201).json({ data: { ...toTemplate(r!), autoMapped: Boolean(detected), detectedFields: (detected ?? []).map((p) => p.field) } })
   })
 )
 
@@ -855,6 +871,44 @@ certificatesRouter.get(
     res.setHeader('Content-Type', t.file_type === 'pdf' ? 'application/pdf' : t.file_key.endsWith('.png') ? 'image/png' : 'image/jpeg')
     res.setHeader('Cache-Control', 'private, max-age=300')
     res.send(bytes)
+  })
+)
+
+/** Re-run automatic field mapping on a stored template (PDF only) and save the result. */
+certificatesRouter.post(
+  '/admin/certificate-templates/:id/auto-map',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const t = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates WHERE id = $1`, [id]) : null
+    if (!t) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    if (t.file_type !== 'pdf') {
+      res.status(422).json({ error: { message: 'Automatic mapping needs a PDF template with real text. Place the fields by hand for an image template.', code: 'NOT_PDF' } })
+      return
+    }
+    const bytes = await getCertFile(t.file_key)
+    if (!bytes) {
+      res.status(404).json({ error: { message: 'Template file missing', code: 'NOT_FOUND' } })
+      return
+    }
+    let detected: Placeholder[] | null = null
+    try {
+      detected = await detectPlaceholders(Buffer.from(bytes))
+    } catch (err) {
+      console.error('[certificates] auto-mapping failed', err)
+    }
+    if (!detected) {
+      res.status(422).json({ error: { message: 'No placeholders found in this template. It may be an image with no text, or use unusual labels. Place the fields by hand.', code: 'NO_MARKERS' } })
+      return
+    }
+    const r = await queryOne<TemplateRow>(
+      `UPDATE cert_templates SET placeholders = $2::jsonb, updated_at = now() WHERE id = $1 RETURNING ${TEMPLATE_COLUMNS}`,
+      [id, JSON.stringify(detected)]
+    )
+    res.json({ data: { ...toTemplate(r!), autoMapped: true, detectedFields: detected.map((p) => p.field) } })
   })
 )
 

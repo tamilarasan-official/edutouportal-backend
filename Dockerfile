@@ -28,7 +28,9 @@ FROM node:22-alpine AS runtime
 
 # dumb-init gives us correct PID 1 signal forwarding, so SIGTERM from Docker
 # actually reaches Node and the graceful shutdown handler runs.
-RUN apk add --no-cache dumb-init
+# poppler-utils (pdftotext, pdftoppm, pdffonts) powers automatic certificate
+# field mapping: reading a template PDF's text positions and sampling its colours.
+RUN apk add --no-cache dumb-init poppler-utils
 
 ENV NODE_ENV=production
 WORKDIR /app
