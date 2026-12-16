@@ -193,3 +193,46 @@ describe('certificate generation', () => {
     assert.equal(dash.templates, 0)
   })
 })
+
+describe('preview and bulk generation', () => {
+  it('previews a certificate and a template without saving anything', async () => {
+    const admin = await createUser(base, 'admin')
+    const cert = await addCert(admin)
+
+    // On-the-fly certificate preview (blank template). Returns a PDF, saves nothing.
+    const prev = await fetch(`${base}/api/cms/admin/certificates/${cert.id}/preview`, { headers: { cookie: admin.client.cookieHeader() } })
+    assert.equal(prev.status, 200)
+    assert.equal(prev.headers.get('content-type'), 'application/pdf')
+    assert.equal(Buffer.from(await prev.arrayBuffer()).subarray(0, 5).toString('latin1'), '%PDF-')
+    assert.equal((await admin.client.get('/api/cms/admin/certificates')).body.data[0].hasPdf, false)
+
+    // Template preview with sample data + the placements being edited (incl. course_code, no shrink).
+    const up = await admin.client.upload('/api/cms/admin/certificate-templates', await templatePdf(), 't.pdf', { name: 'T' })
+    const tpl = up.body.data
+    const tprev = await fetch(`${base}/api/cms/admin/certificate-templates/${tpl.id}/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: admin.client.cookieHeader() },
+      body: JSON.stringify({ placeholders: [{ field: 'course_code', xPct: 0.5, yPct: 0.5, sizePct: 0.05, align: 'center', color: '#111111', bold: false, fit: false }] }),
+    })
+    assert.equal(tprev.status, 200)
+    assert.equal(tprev.headers.get('content-type'), 'application/pdf')
+  })
+
+  it('generates all certificates matching a filter, missing-only by default', async () => {
+    const admin = await createUser(base, 'admin')
+    const mk = (id: string, course: string, code: string) => admin.client.request('POST', '/api/cms/admin/certificates', { certificateId: id, name: id, courseName: course, courseCode: code })
+    await mk('G-1', 'Course X', 'CX1')
+    await mk('G-2', 'Course X', 'CX1')
+    await mk('H-1', 'Course Y', 'CY1')
+
+    const r = await admin.client.request('POST', '/api/cms/admin/certificates/generate-matching', { course: 'CX1' })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    assert.deepEqual([r.body.data.matched, r.body.data.generated], [2, 2])
+    assert.equal((await admin.client.get('/api/cms/admin/certificates?q=H-1')).body.data[0].hasPdf, false)
+
+    // Default only does the ones without a PDF -> 0 now.
+    assert.equal((await admin.client.request('POST', '/api/cms/admin/certificates/generate-matching', { course: 'CX1' })).body.data.generated, 0)
+    // regenerate redoes them.
+    assert.equal((await admin.client.request('POST', '/api/cms/admin/certificates/generate-matching', { course: 'CX1', regenerate: true })).body.data.generated, 2)
+  })
+})

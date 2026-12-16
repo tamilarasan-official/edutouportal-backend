@@ -10,7 +10,7 @@ import { degrees, PDFDocument, rgb, StandardFonts, type PDFFont, type PDFPage } 
  * bytes. A revoked certificate is drawn with a translucent "REVOKED" stamp.
  */
 
-export type PlaceholderField = 'name' | 'program' | 'program_date' | 'certificate_id' | 'issue_date'
+export type PlaceholderField = 'name' | 'program' | 'course_code' | 'program_date' | 'certificate_id' | 'issue_date'
 
 export interface Placeholder {
   field: PlaceholderField
@@ -20,11 +20,14 @@ export interface Placeholder {
   align: 'left' | 'center' | 'right'
   color: string // #rrggbb
   bold: boolean
+  /** Shrink the text to fit the certificate width if it is too long (default true). */
+  fit?: boolean
 }
 
 export interface CertificateValues {
   name: string
   program: string
+  course_code: string
   program_date: string
   certificate_id: string
   issue_date: string
@@ -99,7 +102,7 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
     const font = p.bold ? bold : regular
     let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
     const margin = 0.04 * W
-    size = fitSize(font, value, size, W - 2 * margin)
+    if (p.fit !== false) size = fitSize(font, value, size, W - 2 * margin)
     const textWidth = font.widthOfTextAtSize(value, size)
     const x0 = (p.xPct || 0) * W
     const x = p.align === 'center' ? x0 - textWidth / 2 : p.align === 'right' ? x0 - textWidth : x0

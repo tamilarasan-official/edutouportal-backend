@@ -779,13 +779,14 @@ const toTemplate = (r: TemplateRow) => ({
 })
 
 const placeholderSchema = z.object({
-  field: z.enum(['name', 'program', 'program_date', 'certificate_id', 'issue_date']),
+  field: z.enum(['name', 'program', 'course_code', 'program_date', 'certificate_id', 'issue_date']),
   xPct: z.number().min(0).max(1),
   yPct: z.number().min(0).max(1),
   sizePct: z.number().min(0.005).max(0.5),
   align: z.enum(['left', 'center', 'right']).default('center'),
   color: z.string().regex(/^#?[0-9a-fA-F]{6}$/).default('#111111'),
   bold: z.boolean().default(false),
+  fit: z.boolean().default(true),
 })
 
 // --- templates -------------------------------------------------------------
@@ -852,6 +853,40 @@ certificatesRouter.get(
   })
 )
 
+const SAMPLE_VALUES = {
+  name: 'Asha Rao',
+  program: 'First Principles Workshop',
+  course_code: 'FSF0101',
+  program_date: '10 December 2026',
+  certificate_id: 'EDW-2026-0001',
+  issue_date: '12 December 2026',
+}
+
+/** Render this template with sample details (and the placements being edited) so the admin can check the layout. Nothing is saved. */
+certificatesRouter.post(
+  '/admin/certificate-templates/:id/preview',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const t = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates WHERE id = $1`, [id]) : null
+    if (!t) {
+      res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const parsed = z.object({ placeholders: z.array(placeholderSchema).max(10).optional() }).safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const bytes = await getCertFile(t.file_key)
+    if (!bytes) {
+      res.status(404).json({ error: { message: 'Template file missing', code: 'NOT_FOUND' } })
+      return
+    }
+    const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders: parsed.data.placeholders ?? t.placeholders, values: SAMPLE_VALUES })
+    res.setHeader('Content-Type', 'application/pdf')
+    res.setHeader('Cache-Control', 'no-store')
+    res.send(Buffer.from(pdf))
+  })
+)
+
 const templatePatch = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   programType: z.string().trim().toLowerCase().max(40).optional(),
@@ -909,6 +944,7 @@ certificatesRouter.delete(
 const certValues = (c: Row) => ({
   name: c.holder_name,
   program: c.course_name,
+  course_code: c.course_code,
   program_date: c.program_date ? formatNiceDate(c.program_date) : '',
   certificate_id: c.certificate_id,
   issue_date: c.issued_on ? formatNiceDate(c.issued_on) : '',
@@ -975,6 +1011,27 @@ certificatesRouter.post(
   })
 )
 
+/** Render one certificate on the fly to check it, WITHOUT saving or publishing anything. */
+certificatesRouter.get(
+  '/admin/certificates/:id/preview',
+  admin,
+  wrap(async (req, res) => {
+    const id = String(req.params.id ?? '')
+    const cert = /^[0-9a-f-]{36}$/i.test(id) ? await queryOne<Row>(`SELECT ${COLUMNS} FROM certificates WHERE id = $1`, [id]) : null
+    if (!cert) {
+      res.status(404).json({ error: { message: 'Certificate not found', code: 'NOT_FOUND' } })
+      return
+    }
+    const templateId = typeof req.query.templateId === 'string' && /^[0-9a-f-]{36}$/i.test(req.query.templateId) ? req.query.templateId : null
+    const t = await templateInput(templateId)
+    const pdf = await renderCertificate({ template: { bytes: t.bytes, type: t.type }, placeholders: t.placeholders, values: certValues(cert) })
+    res.setHeader('Content-Type', 'application/pdf')
+    res.setHeader('Content-Disposition', `inline; filename="preview-${cert.certificate_id}.pdf"`)
+    res.setHeader('Cache-Control', 'no-store')
+    res.send(Buffer.from(pdf))
+  })
+)
+
 const idsSchema = z.object({
   ids: z.array(z.string().regex(/^[0-9a-f-]{36}$/i)).min(1).max(5000),
   templateId: z.string().regex(/^[0-9a-f-]{36}$/i).optional(),
@@ -1001,6 +1058,55 @@ certificatesRouter.post(
     }
     await audit(req, 'generated', null, null, { count: done, templateId })
     res.json({ data: { generated: done, errorCount: errors.length, errors: errors.slice(0, 20) } })
+  })
+)
+
+/**
+ * Generate certificates for everyone matching the current admin filter (course,
+ * status, search). By default only the ones that don't have a PDF yet; pass
+ * regenerate to redo them all. One click to make a whole course's certificates.
+ */
+certificatesRouter.post(
+  '/admin/certificates/generate-matching',
+  admin,
+  wrap(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const templateId = typeof body.templateId === 'string' && /^[0-9a-f-]{36}$/i.test(body.templateId) ? body.templateId : null
+    const regenerate = body.regenerate === true
+    const q = String(body.q ?? '').trim()
+    const status = String(body.status ?? '')
+    const course = String(body.course ?? '').trim().toUpperCase()
+
+    const where: string[] = []
+    const params: SqlParam[] = []
+    if (!regenerate) where.push(`file_status = 'none'`)
+    if (q) {
+      params.push(`%${q.replace(/[\\%_]/g, (c) => '\\' + c)}%`, `%${normaliseId(q).replace(/[\\%_]/g, (c) => '\\' + c)}%`)
+      where.push(`(certificate_id LIKE $${params.length} OR holder_name ILIKE $${params.length - 1} OR course_name ILIKE $${params.length - 1} OR course_code ILIKE $${params.length - 1})`)
+    }
+    if (status === 'valid' || status === 'revoked') {
+      params.push(status)
+      where.push(`status = $${params.length}`)
+    }
+    if (course) {
+      params.push(course)
+      where.push(`course_code = $${params.length}`)
+    }
+    const w = where.length ? `WHERE ${where.join(' AND ')}` : ''
+    const rows = await query<Row>(`SELECT ${COLUMNS} FROM certificates ${w} ORDER BY created_at LIMIT 5000`, params)
+
+    let done = 0
+    const errors: string[] = []
+    for (const cert of rows) {
+      try {
+        await generateOne(cert, templateId)
+        done++
+      } catch (err) {
+        errors.push(`${cert.certificate_id}: ${err instanceof Error ? err.message : 'failed'}`)
+      }
+    }
+    await audit(req, 'generated', null, null, { count: done, templateId, matching: true })
+    res.json({ data: { generated: done, matched: rows.length, errorCount: errors.length, errors: errors.slice(0, 20) } })
   })
 )
 
