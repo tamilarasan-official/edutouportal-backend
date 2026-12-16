@@ -950,6 +950,11 @@ certificatesRouter.post(
         placeholders: z.array(placeholderSchema).max(10).optional(),
         description: z.string().trim().max(2000).optional(),
         nameScale: z.number().min(0.3).max(1.5).optional(),
+        // The wizard's own choices, so the preview shows the real dates/course.
+        issuedOn: z.string().max(20).optional(),
+        programDate: z.string().max(20).optional(),
+        courseName: z.string().trim().max(160).optional(),
+        courseCode: z.string().trim().max(40).optional(),
       })
       .safeParse(req.body ?? {})
     if (!parsed.success) return validationError(res, parsed.error)
@@ -973,7 +978,18 @@ certificatesRouter.post(
         console.error('[certificates] auto-map on preview failed', err)
       }
     }
-    const values = parsed.data.description != null ? { ...SAMPLE_VALUES, description: parsed.data.description.trim() } : SAMPLE_VALUES
+    const d = parsed.data
+    const iso = (x?: string) => (x ? parseDate(x) : null)
+    const issued = iso(d.issuedOn)
+    const pdate = iso(d.programDate)
+    const values = {
+      ...SAMPLE_VALUES,
+      ...(d.description != null ? { description: d.description.trim() } : {}),
+      ...(issued ? { issue_date: formatNiceDate(issued) } : {}),
+      ...(pdate ? { program_date: formatNiceDate(pdate) } : {}),
+      ...(d.courseName ? { program: d.courseName } : {}),
+      ...(d.courseCode ? { course_code: d.courseCode.toUpperCase() } : {}),
+    }
     const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders, values, nameScale: parsed.data.nameScale })
     res.setHeader('Content-Type', 'application/pdf')
     res.setHeader('Cache-Control', 'no-store')

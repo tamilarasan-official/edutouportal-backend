@@ -94,41 +94,52 @@ function fitSize(font: PDFFont, textStr: string, size: number, maxWidth: number)
   return s
 }
 
-type ParagraphTok = { word: string; bold: boolean }
+type ParagraphRun = { text: string; bold: boolean }
+/** One word; may mix bold and regular pieces with no space between (e.g. "**2026**,"). */
+type ParagraphTok = ParagraphRun[]
 
 /**
  * Wrap `**bold**`-marked text into lines for a given width and font size. Text
- * between a pair of `**` is bold; explicit newlines force a break.
+ * between a pair of `**` is bold; explicit newlines force a break. Pieces that
+ * touch across a `**` (no whitespace between) stay one word, so punctuation
+ * right after bold text gets no stray space and never wraps on its own.
  */
 function wrapParagraph(text: string, maxWidth: number, size: number, regular: PDFFont, bold: PDFFont): ParagraphTok[][] {
-  const spaceW = (f: PDFFont) => f.widthOfTextAtSize(' ', size)
+  const space = regular.widthOfTextAtSize(' ', size)
+  const wordW = (w: ParagraphTok) => w.reduce((t, r) => t + (r.bold ? bold : regular).widthOfTextAtSize(r.text, size), 0)
   const lines: ParagraphTok[][] = []
   for (const rawLine of text.split(/\r?\n/)) {
-    const toks: ParagraphTok[] = []
+    const words: ParagraphTok[] = []
+    let gap = true
     rawLine.split('**').forEach((part, idx) => {
       const b = idx % 2 === 1
-      for (const w of part.split(/\s+/)) if (w) toks.push({ word: w, bold: b })
+      for (const piece of part.split(/(\s+)/)) {
+        if (!piece) continue
+        if (/^\s+$/.test(piece)) {
+          gap = true
+          continue
+        }
+        const last = words[words.length - 1]
+        if (last && !gap) last.push({ text: piece, bold: b })
+        else words.push([{ text: piece, bold: b }])
+        gap = false
+      }
     })
-    if (!toks.length) {
+    if (!words.length) {
       lines.push([])
       continue
     }
     let cur: ParagraphTok[] = []
     let curW = 0
-    for (const tk of toks) {
-      const f = tk.bold ? bold : regular
-      const ww = f.widthOfTextAtSize(tk.word, size)
-      if (cur.length === 0) {
-        cur = [tk]
-        curW = ww
-      } else if (curW + spaceW(f) + ww > maxWidth) {
+    for (const w of words) {
+      const ww = wordW(w)
+      if (cur.length && curW + space + ww > maxWidth) {
         lines.push(cur)
-        cur = [tk]
-        curW = ww
-      } else {
-        cur.push(tk)
-        curW += spaceW(f) + ww
+        cur = []
+        curW = 0
       }
+      curW += (cur.length ? space : 0) + ww
+      cur.push(w)
     }
     if (cur.length) lines.push(cur)
   }
@@ -136,18 +147,19 @@ function wrapParagraph(text: string, maxWidth: number, size: number, regular: PD
 }
 
 function drawParagraphLines(page: PDFPage, lines: ParagraphTok[][], o: { x: number; top: number; size: number; lineGap: number; regular: PDFFont; bold: PDFFont; color: ReturnType<typeof hexToRgb> }): void {
-  const spaceW = (f: PDFFont) => f.widthOfTextAtSize(' ', o.size)
+  const space = o.regular.widthOfTextAtSize(' ', o.size)
   // `top` is the top of the em box; the baseline is one ascender (~0.97 em) below.
   let baseline = o.top - o.size * 0.97
   for (const line of lines) {
     let x = o.x
-    for (let i = 0; i < line.length; i++) {
-      const tk = line[i]!
-      const f = tk.bold ? o.bold : o.regular
-      if (i > 0) x += spaceW(f)
-      page.drawText(tk.word, { x, y: baseline, size: o.size, font: f, color: o.color })
-      x += f.widthOfTextAtSize(tk.word, o.size)
-    }
+    line.forEach((word, i) => {
+      if (i > 0) x += space
+      for (const r of word) {
+        const f = r.bold ? o.bold : o.regular
+        page.drawText(r.text, { x, y: baseline, size: o.size, font: f, color: o.color })
+        x += f.widthOfTextAtSize(r.text, o.size)
+      }
+    })
     baseline -= o.lineGap
   }
 }
@@ -185,6 +197,29 @@ const CONFUSABLES: Record<string, string> = {
  * drop control / zero-width / BOM characters that render as a box, and — for codes —
  * swap cross-script look-alike letters for their ASCII equivalents.
  */
+/**
+ * Fill the tags an admin can write in the certificate text with this
+ * certificate's own details, e.g. "held on {programme_date}" → "held on
+ * 14 December 2026". Unknown tags are left as typed.
+ */
+export function fillTags(text: string, v: CertificateValues): string {
+  const tags: Record<string, string> = {
+    programme_date: v.program_date,
+    program_date: v.program_date,
+    issue_date: v.issue_date,
+    issued_date: v.issue_date,
+    course: v.program,
+    course_name: v.program,
+    course_code: v.course_code,
+    name: v.name,
+    certificate_id: v.certificate_id,
+  }
+  return text.replace(/\{\s*([a-z_]+)\s*\}/gi, (m, k: string) => {
+    const val = tags[k.toLowerCase()]
+    return val ? val : m
+  })
+}
+
 function sanitizeText(raw: string, mapConfusables: boolean): string {
   const out: string[] = []
   for (const ch of raw.normalize('NFKC')) {
@@ -243,7 +278,10 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
 
   for (const p of input.placeholders) {
     // Codes/IDs get look-alike letters mapped to ASCII; prose only gets cleaned.
-    let value = sanitizeText((input.values[p.field] ?? '').toString(), p.field !== 'description').trim()
+    let raw = (input.values[p.field] ?? '').toString()
+    // The certificate text can mention this certificate's dates/course via tags.
+    if (p.field === 'description') raw = fillTags(raw, input.values)
+    let value = sanitizeText(raw, p.field !== 'description').trim()
     // The participant name is printed in capitals by default.
     if (p.field === 'name') value = value.toUpperCase()
     if (!value) continue
