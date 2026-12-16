@@ -1187,6 +1187,110 @@ certificatesRouter.post(
   })
 )
 
+/**
+ * Bulk Certificate Generation (the structured wizard).
+ *
+ * One call does the whole job: for a chosen template, course name, a base
+ * certificate ID and the two dates, it reads a list of participants (name +
+ * optional email), gives each a unique certificate ID derived from the base,
+ * creates the record, and generates its PDF — all in one step. Duplicate names
+ * within the upload are collapsed, so the same list never makes two certificates
+ * for one person.
+ */
+const bulkGenSchema = z.object({
+  templateId: z.string().regex(/^[0-9a-f-]{36}$/i).optional(),
+  courseName: z.string().trim().min(1, 'Course name is required.').max(160),
+  certificateId: z.string().trim().min(1, 'Certificate ID is required.').max(50),
+  issuedOn: z.string().optional().default(''),
+  programDate: z.string().optional().default(''),
+  participants: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        email: z.string().trim().max(160).optional().default(''),
+      })
+    )
+    .min(1, 'Upload at least one participant name.')
+    .max(5000, 'Up to 5,000 participants at a time.'),
+})
+
+certificatesRouter.post(
+  '/admin/certificates/bulk-generate',
+  admin,
+  wrap(async (req, res) => {
+    const parsed = bulkGenSchema.safeParse(req.body ?? {})
+    if (!parsed.success) return validationError(res, parsed.error)
+    const d = parsed.data
+    const issued = parseDate(d.issuedOn)
+    const pdate = parseDate(d.programDate)
+    if (!issued) {
+      res.status(422).json({ error: { message: 'Issued date is required. Use 12-03-2025 or 2025-03-12.', code: 'VALIDATION', errors: { issuedOn: 'Required.' } } })
+      return
+    }
+    if (!pdate) {
+      res.status(422).json({ error: { message: 'Programme date is required. Use 12-03-2025 or 2025-03-12.', code: 'VALIDATION', errors: { programDate: 'Required.' } } })
+      return
+    }
+    const base = normaliseId(d.certificateId)
+    if (!ID_RE.test(`${base}-0001`)) {
+      res.status(422).json({ error: { message: 'Certificate ID: letters and numbers only (- / _ allowed).', code: 'VALIDATION', errors: { certificateId: 'Invalid certificate ID.' } } })
+      return
+    }
+    const templateId = d.templateId && /^[0-9a-f-]{36}$/i.test(d.templateId) ? d.templateId : null
+    const courseName = d.courseName.trim().replace(/\s+/g, ' ')
+
+    // One certificate per distinct name (no duplicates from the same upload).
+    const seen = new Set<string>()
+    const people = d.participants.filter((p) => {
+      const k = p.name.trim().toLowerCase()
+      if (!k || seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+
+    // Unique IDs derived from the entered base, continuing past any that exist.
+    const existing = await query<{ certificate_id: string }>(
+      `SELECT certificate_id FROM certificates WHERE certificate_id LIKE $1`,
+      [base.replace(/[\\%_]/g, (c) => '\\' + c) + '-%']
+    )
+    const used = new Set(existing.map((r) => r.certificate_id))
+    let seq = 1
+    const nextId = () => {
+      let id: string
+      do {
+        id = `${base}-${String(seq).padStart(4, '0')}`
+        seq++
+      } while (used.has(id))
+      used.add(id)
+      return id
+    }
+
+    let generated = 0
+    const errors: string[] = []
+    for (const p of people) {
+      const certId = nextId()
+      try {
+        const r = await queryOne<Row>(
+          `INSERT INTO certificates (certificate_id, holder_name, participant_email, course_code, course_name, issued_on, program_date, template_id)
+           VALUES ($1, $2, $3, $4, $5, $6::date, $7::date, $8)
+           ON CONFLICT (certificate_id) DO NOTHING RETURNING ${COLUMNS}`,
+          [certId, p.name.trim(), p.email.trim().toLowerCase(), courseName.slice(0, 40), courseName, issued, pdate, templateId]
+        )
+        if (!r) {
+          errors.push(`${certId}: already exists`)
+          continue
+        }
+        await generateOne(r, templateId)
+        generated++
+      } catch (err) {
+        errors.push(`${p.name}: ${err instanceof Error ? err.message : 'failed'}`)
+      }
+    }
+    await audit(req, 'generated', null, null, { bulk: true, count: generated, templateId, courseName, base })
+    res.json({ data: { generated, total: people.length, duplicatesSkipped: d.participants.length - people.length, errorCount: errors.length, errors: errors.slice(0, 20) } })
+  })
+)
+
 // --- download (admin) ------------------------------------------------------
 
 async function streamCertPdf(res: Response, cert: { id: string; certificate_id: string; pdf_key: string | null; status?: string }, revoked = false): Promise<boolean> {
