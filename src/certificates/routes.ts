@@ -1021,7 +1021,24 @@ async function templateInput(templateId: string | null): Promise<{ bytes: Buffer
     const t = await queryOne<TemplateRow>(`SELECT ${TEMPLATE_COLUMNS} FROM cert_templates WHERE id = $1`, [templateId])
     if (t) {
       const bytes = await getCertFile(t.file_key)
-      if (bytes) return { bytes, type: t.file_type, placeholders: t.placeholders, templateId: t.id }
+      if (bytes) {
+        let placeholders = t.placeholders
+        // Self-heal: a PDF template with no fields (e.g. uploaded before automatic
+        // mapping existed) is mapped now, on first use, and the result saved — so
+        // the baked "NAME"/ID is covered and replaced without a manual re-upload.
+        if (t.file_type === 'pdf' && (!placeholders || placeholders.length === 0)) {
+          try {
+            const detected = await detectPlaceholders(Buffer.from(bytes))
+            if (detected && detected.length) {
+              placeholders = detected
+              await query(`UPDATE cert_templates SET placeholders = $2::jsonb, updated_at = now() WHERE id = $1`, [t.id, JSON.stringify(detected)])
+            }
+          } catch (err) {
+            console.error('[certificates] auto-map on generate failed', err)
+          }
+        }
+        return { bytes, type: t.file_type, placeholders, templateId: t.id }
+      }
     }
   }
   // No template chosen (or missing file): a plain bordered certificate with sensible default spots.
