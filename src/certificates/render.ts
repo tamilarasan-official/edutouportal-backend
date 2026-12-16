@@ -168,6 +168,36 @@ function isPng(b: Buffer): boolean {
   return b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
 }
 
+// Latin look-alikes from other scripts (Cyrillic/Greek) that have no glyph in
+// Montserrat and would otherwise render as a ▯ (.notdef) box. Mapped to ASCII
+// so an ID or code that was pasted with a stray look-alike still prints right.
+const CONFUSABLES: Record<string, string> = {
+  А: 'A', В: 'B', Е: 'E', К: 'K', М: 'M', Н: 'H', О: 'O', Р: 'P', С: 'C', Т: 'T', Х: 'X',
+  а: 'a', е: 'e', о: 'o', р: 'p', с: 'c', х: 'x', у: 'y',
+  Α: 'A', Β: 'B', Ε: 'E', Ζ: 'Z', Η: 'H', Ι: 'I', Κ: 'K', Μ: 'M', Ν: 'N', Ο: 'O', Ρ: 'P', Τ: 'T', Υ: 'Y', Χ: 'X',
+}
+
+/**
+ * Make a value safe to draw: normalise compatibility forms (full-width, ligatures),
+ * drop control / zero-width / BOM characters that render as a box, and — for codes —
+ * swap cross-script look-alike letters for their ASCII equivalents.
+ */
+function sanitizeText(raw: string, mapConfusables: boolean): string {
+  const out: string[] = []
+  for (const ch of raw.normalize('NFKC')) {
+    const cp = ch.codePointAt(0)!
+    // Drop C0/C1 controls, soft hyphen, zero-width marks, line/para separators and BOM.
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0xad || (cp >= 0x200b && cp <= 0x200f) || cp === 0x2028 || cp === 0x2029 || cp === 0x2060 || cp === 0xfeff) continue
+    // Map Greek/Cyrillic look-alike letters to ASCII for codes.
+    if (mapConfusables && ((cp >= 0x370 && cp <= 0x3ff) || (cp >= 0x400 && cp <= 0x4ff))) {
+      out.push(CONFUSABLES[ch] ?? ch)
+      continue
+    }
+    out.push(ch)
+  }
+  return out.join('')
+}
+
 export function isPdfBytes(b: Buffer): boolean {
   return b.length > 4 && b.subarray(0, 5).toString('latin1') === '%PDF-'
 }
@@ -209,7 +239,10 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
   const mb = page.getMediaBox()
 
   for (const p of input.placeholders) {
-    const value = (input.values[p.field] ?? '').toString().trim()
+    // Codes/IDs get look-alike letters mapped to ASCII; prose only gets cleaned.
+    let value = sanitizeText((input.values[p.field] ?? '').toString(), p.field !== 'description').trim()
+    // The participant name is printed in capitals by default.
+    if (p.field === 'name') value = value.toUpperCase()
     if (!value) continue
 
     // Multi-line body/description: wrap to a box, honour **bold**, cover the baked
