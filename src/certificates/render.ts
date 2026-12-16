@@ -106,8 +106,10 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
     const textWidth = font.widthOfTextAtSize(value, size)
     const x0 = (p.xPct || 0) * W
     const x = p.align === 'center' ? x0 - textWidth / 2 : p.align === 'right' ? x0 - textWidth : x0
-    // Editor y is from the top; pdf-lib y is from the bottom, and text draws from its baseline.
-    const y = H - (p.yPct || 0) * H - size
+    // (xPct, yPct) is the VISUAL CENTRE of the text, matching the admin editor:
+    // horizontally anchored by `align`, vertically centred on the point. pdf-lib's
+    // y is the baseline (from the bottom), and the cap centre sits ~0.35*size above it.
+    const y = H - (p.yPct || 0) * H - 0.35 * size
     page.drawText(value, { x, y, size, font, color: hexToRgb(p.color || '#111111') })
   }
 
