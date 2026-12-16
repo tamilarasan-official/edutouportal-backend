@@ -793,6 +793,7 @@ const placeholderSchema = z.object({
   coverColor: z.string().regex(/^#?[0-9a-fA-F]{6}$/).default('#000000'),
   coverPad: z.number().min(0).max(0.5).default(0),
   coverH: z.number().min(0).max(0.5).default(0),
+  coverW: z.number().min(0).max(1).default(0),
 })
 
 // --- templates -------------------------------------------------------------

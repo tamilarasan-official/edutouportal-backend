@@ -125,15 +125,21 @@ function findLabeledValue(words: Word[], label: string[]): LabeledHit | null {
       labelEnd = Math.max(labelEnd, next.xMax)
     }
     if (!ok) continue
-    // The value is the next word(s) to the right on the same line.
-    const value = sameLine
-      .filter((w) => w.xMin > labelEnd + 0.5)
-      .sort((a, b) => a.xMin - b.xMin)
     const height = first.yMax - first.yMin
+    // The value is the run of word(s) immediately to the right of the label.
+    // Stop at the first big horizontal gap so stray background text (e.g. the
+    // halftone "FSF0101" dots scattered across the page) is never swallowed.
+    const right = sameLine.filter((w) => w.xMin > labelEnd + 0.5).sort((a, b) => a.xMin - b.xMin)
+    const value: Word[] = []
+    let cursor = labelEnd
+    for (const w of right) {
+      const gap = w.xMin - cursor
+      if (value.length === 0 ? gap > height * 2.5 : gap > height * 1.0) break
+      value.push(w)
+      cursor = w.xMax
+    }
     if (value.length) {
-      const vMin = value[0]!.xMin
-      const vMax = value[value.length - 1]!.xMax
-      return { valueXMin: vMin, centreY: lineY, height, hasValue: true, valueXMax: vMax }
+      return { valueXMin: value[0]!.xMin, centreY: lineY, height, hasValue: true, valueXMax: value[value.length - 1]!.xMax }
     }
     return { valueXMin: labelEnd + height * 0.4, centreY: lineY, height, hasValue: false, valueXMax: labelEnd + height * 0.4 }
   }
@@ -158,6 +164,7 @@ function buildName(w: Word, W: number, H: number, raster: Raster, hasMontserrat:
     coverColor: bg,
     coverPad: 0,
     coverH: (capH * 1.25) / H,
+    coverW: (w.xMax - w.xMin) / W,
   }
 }
 
@@ -180,6 +187,7 @@ function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: num
     coverColor: bg,
     coverPad: 0,
     coverH: (hit.height * 1.35) / H,
+    coverW: hit.hasValue ? (hit.valueXMax - hit.valueXMin) / W : 0,
   }
 }
 

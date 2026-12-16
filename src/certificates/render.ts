@@ -43,6 +43,13 @@ export interface Placeholder {
   coverPad?: number
   /** Cover box height as a fraction of page height. 0/undefined = auto from the text size. */
   coverH?: number
+  /**
+   * Explicit cover width as a fraction of page width, anchored like the text.
+   * Set by automatic mapping to the baked placeholder's own width, so the baked
+   * text is hidden in full even when the new value is shorter. 0/undefined = auto
+   * (size the box to the new value instead).
+   */
+  coverW?: number
 }
 
 export interface CertificateValues {
@@ -154,9 +161,21 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
     const centreY = mb.y + H - (p.yPct || 0) * H
     // Hide placeholder text baked into the template with a solid box, then print on top.
     if (p.cover) {
-      const cw = textWidth + 0.6 * size + Math.max(0, p.coverPad || 0) * W
       const ch = p.coverH && p.coverH > 0 ? p.coverH * H : 1.4 * size
-      page.drawRectangle({ x: x + textWidth / 2 - cw / 2, y: centreY - ch / 2, width: cw, height: ch, color: hexToRgb(p.coverColor || '#000000') })
+      let cw: number
+      let cx: number
+      if (p.coverW && p.coverW > 0) {
+        // Explicit width (from auto-mapping): hide exactly the baked label, anchored
+        // like the text, so a short value can't leave the baked text peeking out.
+        cw = Math.max(p.coverW * W, textWidth) + 0.3 * size + Math.max(0, p.coverPad || 0) * W
+        // Left-anchored exactly at the value start so a cover never reaches back
+        // over a preceding baked label (e.g. "Certificate ID:").
+        cx = p.align === 'center' ? x0 - cw / 2 : p.align === 'right' ? x0 - cw : x0
+      } else {
+        cw = textWidth + 0.6 * size + Math.max(0, p.coverPad || 0) * W
+        cx = x + textWidth / 2 - cw / 2
+      }
+      page.drawRectangle({ x: cx, y: centreY - ch / 2, width: cw, height: ch, color: hexToRgb(p.coverColor || '#000000') })
     }
     const y = centreY - 0.35 * size
     page.drawText(value, { x, y, size, font, color: hexToRgb(p.color || '#111111') })
