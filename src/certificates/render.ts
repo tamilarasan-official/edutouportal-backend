@@ -74,6 +74,8 @@ export interface RenderInput {
   placeholders: Placeholder[]
   values: CertificateValues
   revoked?: boolean
+  /** Scale the participant name size (1 = as mapped from the template). */
+  nameScale?: number
 }
 
 function hexToRgb(hex: string) {
@@ -240,6 +242,8 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
 
     const font = pickFont(p)
     let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
+    // The name can be scaled per generation (it's often baked very large).
+    if (p.field === 'name' && input.nameScale && input.nameScale > 0) size = Math.max(6, Math.round(size * input.nameScale))
     const margin = 0.04 * W
     const x0 = mb.x + (p.xPct || 0) * W
     // Space the text actually has, measured from its anchor toward the nearer edge,

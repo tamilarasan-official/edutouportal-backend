@@ -943,7 +943,13 @@ certificatesRouter.post(
       res.status(404).json({ error: { message: 'Template not found', code: 'NOT_FOUND' } })
       return
     }
-    const parsed = z.object({ placeholders: z.array(placeholderSchema).max(10).optional() }).safeParse(req.body ?? {})
+    const parsed = z
+      .object({
+        placeholders: z.array(placeholderSchema).max(10).optional(),
+        description: z.string().trim().max(2000).optional(),
+        nameScale: z.number().min(0.3).max(1.5).optional(),
+      })
+      .safeParse(req.body ?? {})
     if (!parsed.success) return validationError(res, parsed.error)
     const bytes = await getCertFile(t.file_key)
     if (!bytes) {
@@ -965,7 +971,8 @@ certificatesRouter.post(
         console.error('[certificates] auto-map on preview failed', err)
       }
     }
-    const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders, values: SAMPLE_VALUES })
+    const values = parsed.data.description != null ? { ...SAMPLE_VALUES, description: parsed.data.description.trim() } : SAMPLE_VALUES
+    const pdf = await renderCertificate({ template: { bytes, type: t.file_type }, placeholders, values, nameScale: parsed.data.nameScale })
     res.setHeader('Content-Type', 'application/pdf')
     res.setHeader('Cache-Control', 'no-store')
     res.send(Buffer.from(pdf))
@@ -1056,6 +1063,14 @@ function needsRemap(placeholders: Placeholder[] | null | undefined): boolean {
   if (placeholders.some((p) => !AUTO_FIELDS.has(p.field))) return true
   const name = placeholders.find((p) => p.field === 'name')
   if (name && !((name.coverW ?? 0) > 0)) return true
+  // Footer values (Certificate ID, Course Code, dates) must match: an older build
+  // sized each from its own label and could leave them in different fonts/sizes.
+  const footers = placeholders.filter((p) => p.field === 'certificate_id' || p.field === 'course_code' || p.field === 'program_date' || p.field === 'issue_date')
+  if (footers.length >= 2) {
+    const sizes = footers.map((p) => p.sizePct || 0)
+    if (Math.max(...sizes) - Math.min(...sizes) > 0.0015) return true
+    if (new Set(footers.map((p) => p.font || '')).size > 1) return true
+  }
   return false
 }
 
@@ -1096,13 +1111,14 @@ async function templateInput(templateId: string | null): Promise<{ bytes: Buffer
   return { bytes: blank.bytes, type: blank.type, placeholders, templateId: null }
 }
 
-async function generateOne(cert: Row, templateId: string | null): Promise<Row> {
+async function generateOne(cert: Row, templateId: string | null, nameScale?: number): Promise<Row> {
   const t = await templateInput(templateId)
   const pdf = await renderCertificate({
     template: { bytes: t.bytes, type: t.type },
     placeholders: t.placeholders,
     values: certValues(cert),
     revoked: false,
+    nameScale,
   })
   const key = certPdfKey(cert.id)
   await putCertFile(key, Buffer.from(pdf), 'application/pdf')
@@ -1252,6 +1268,8 @@ const bulkGenSchema = z.object({
   certificateId: z.string().trim().max(50).optional().default(''),
   // The editable body/description drawn over the template's baked paragraph.
   description: z.string().trim().max(2000).optional().default(''),
+  // Scale the (often very large) baked name. 1 = as mapped from the template.
+  nameScale: z.number().min(0.3).max(1.5).optional().default(1),
   issuedOn: z.string().optional().default(''),
   programDate: z.string().optional().default(''),
   participants: z
@@ -1355,7 +1373,7 @@ certificatesRouter.post(
           errors.push(`${certId}: already exists`)
           continue
         }
-        await generateOne(r, templateId)
+        await generateOne(r, templateId, d.nameScale)
         generated++
       } catch (err) {
         errors.push(`${p.name}: ${err instanceof Error ? err.message : 'failed'}`)
