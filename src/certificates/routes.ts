@@ -1279,6 +1279,10 @@ const bulkGenSchema = z.object({
   description: z.string().trim().max(2000).optional().default(''),
   // Scale the (often very large) baked name. 1 = as mapped from the template.
   nameScale: z.number().min(0.3).max(1.5).optional().default(1),
+  // After generating, publish each certificate and email the participant their
+  // private download link (only those with an email address).
+  sendEmail: z.boolean().optional().default(false),
+  attachPdf: z.boolean().optional().default(false),
   issuedOn: z.string().optional().default(''),
   programDate: z.string().optional().default(''),
   participants: z
@@ -1364,6 +1368,8 @@ certificatesRouter.post(
     }
 
     let generated = 0
+    let emailed = 0
+    let noEmail = 0
     const errors: string[] = []
     for (const p of people) {
       const certId = await nextId()
@@ -1382,14 +1388,24 @@ certificatesRouter.post(
           errors.push(`${certId}: already exists`)
           continue
         }
-        await generateOne(r, templateId)
+        const g = await generateOne(r, templateId)
         generated++
+        if (d.sendEmail) {
+          if (!g.participant_email) noEmail++
+          else {
+            const full = await queryOne<Row & { pdf_key: string | null; download_token: string | null }>(`SELECT ${CERT_FULL} FROM certificates WHERE id = $1`, [g.id])
+            const problem = full ? await emailCert(full, { attach: d.attachPdf }) : 'Certificate missing.'
+            if (problem) errors.push(`${g.certificate_id}: email not sent — ${problem}`)
+            else emailed++
+          }
+        }
       } catch (err) {
         errors.push(`${p.name}: ${err instanceof Error ? err.message : 'failed'}`)
       }
     }
-    await audit(req, 'generated', null, null, { bulk: true, count: generated, templateId, courseName, programType: d.programType || null })
-    res.json({ data: { generated, total: people.length, duplicatesSkipped: d.participants.length - people.length, errorCount: errors.length, errors: errors.slice(0, 20) } })
+    await audit(req, 'generated', null, null, { bulk: true, count: generated, templateId, courseName, programType: d.programType || null, emailed })
+    if (emailed) processOutbox().catch(() => {})
+    res.json({ data: { generated, emailed, noEmail, total: people.length, duplicatesSkipped: d.participants.length - people.length, errorCount: errors.length, errors: errors.slice(0, 20) } })
   })
 )
 
@@ -1473,6 +1489,9 @@ async function emailCert(cert: Row & { pdf_key: string | null; download_token: s
     subjectTemplate: opts.subject,
     bodyTemplate: opts.body,
   })
+  // The magic link only opens a published certificate — emailing it makes it live,
+  // otherwise the participant would get a link that says "not available".
+  if (!cert.published) await query(`UPDATE certificates SET published = true, updated_at = now() WHERE id = $1`, [cert.id])
   const attachment = opts.attach && cert.pdf_key ? { key: cert.pdf_key, name: `${cert.certificate_id}.pdf` } : undefined
   await queueCertificateEmail(cert.id, cert.participant_email, mail, attachment)
   return null
