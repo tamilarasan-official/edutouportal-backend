@@ -22,7 +22,7 @@ const montserratBytes = {
  * bytes. A revoked certificate is drawn with a translucent "REVOKED" stamp.
  */
 
-export type PlaceholderField = 'name' | 'program' | 'course_code' | 'program_date' | 'certificate_id' | 'issue_date'
+export type PlaceholderField = 'name' | 'program' | 'course_code' | 'program_date' | 'certificate_id' | 'issue_date' | 'description'
 
 export interface Placeholder {
   field: PlaceholderField
@@ -50,6 +50,13 @@ export interface Placeholder {
    * (size the box to the new value instead).
    */
   coverW?: number
+  /**
+   * Multi-line paragraph (the certificate body/description). yPct is the TOP of
+   * the text block, the value wraps to boxW, and `**bold**` markup is honoured.
+   */
+  multiline?: boolean
+  /** Wrap width as a fraction of page width, for a multiline paragraph. */
+  boxW?: number
 }
 
 export interface CertificateValues {
@@ -59,6 +66,7 @@ export interface CertificateValues {
   program_date: string
   certificate_id: string
   issue_date: string
+  description: string
 }
 
 export interface RenderInput {
@@ -80,6 +88,63 @@ function fitSize(font: PDFFont, textStr: string, size: number, maxWidth: number)
   let s = size
   while (s > 6 && font.widthOfTextAtSize(textStr, s) > maxWidth) s -= 1
   return s
+}
+
+type ParagraphTok = { word: string; bold: boolean }
+
+/**
+ * Wrap `**bold**`-marked text into lines for a given width and font size. Text
+ * between a pair of `**` is bold; explicit newlines force a break.
+ */
+function wrapParagraph(text: string, maxWidth: number, size: number, regular: PDFFont, bold: PDFFont): ParagraphTok[][] {
+  const spaceW = (f: PDFFont) => f.widthOfTextAtSize(' ', size)
+  const lines: ParagraphTok[][] = []
+  for (const rawLine of text.split(/\r?\n/)) {
+    const toks: ParagraphTok[] = []
+    rawLine.split('**').forEach((part, idx) => {
+      const b = idx % 2 === 1
+      for (const w of part.split(/\s+/)) if (w) toks.push({ word: w, bold: b })
+    })
+    if (!toks.length) {
+      lines.push([])
+      continue
+    }
+    let cur: ParagraphTok[] = []
+    let curW = 0
+    for (const tk of toks) {
+      const f = tk.bold ? bold : regular
+      const ww = f.widthOfTextAtSize(tk.word, size)
+      if (cur.length === 0) {
+        cur = [tk]
+        curW = ww
+      } else if (curW + spaceW(f) + ww > maxWidth) {
+        lines.push(cur)
+        cur = [tk]
+        curW = ww
+      } else {
+        cur.push(tk)
+        curW += spaceW(f) + ww
+      }
+    }
+    if (cur.length) lines.push(cur)
+  }
+  return lines
+}
+
+function drawParagraphLines(page: PDFPage, lines: ParagraphTok[][], o: { x: number; top: number; size: number; lineGap: number; regular: PDFFont; bold: PDFFont; color: ReturnType<typeof hexToRgb> }): void {
+  const spaceW = (f: PDFFont) => f.widthOfTextAtSize(' ', o.size)
+  let baseline = o.top - o.size * 0.8
+  for (const line of lines) {
+    let x = o.x
+    for (let i = 0; i < line.length; i++) {
+      const tk = line[i]!
+      const f = tk.bold ? o.bold : o.regular
+      if (i > 0) x += spaceW(f)
+      page.drawText(tk.word, { x, y: baseline, size: o.size, font: f, color: o.color })
+      x += f.widthOfTextAtSize(tk.word, o.size)
+    }
+    baseline -= o.lineGap
+  }
 }
 
 async function basePage(doc: PDFDocument, template: RenderInput['template']): Promise<PDFPage> {
@@ -144,6 +209,35 @@ export async function renderCertificate(input: RenderInput): Promise<Uint8Array>
   for (const p of input.placeholders) {
     const value = (input.values[p.field] ?? '').toString().trim()
     if (!value) continue
+
+    // Multi-line body/description: wrap to a box, honour **bold**, cover the baked
+    // paragraph. yPct is the TOP of the block (not the centre).
+    if (p.multiline) {
+      const parRegular = p.font === 'montserrat' && montRegular ? montRegular : regular
+      const parBold = p.font === 'montserrat' && montBold ? montBold : bold
+      const x0 = mb.x + (p.xPct || 0) * W
+      const topY = mb.y + H - (p.yPct || 0) * H
+      const boxW = Math.max(40, (p.boxW || p.coverW || 0.5) * W)
+      // Available height = the baked paragraph's own height, so custom text of any
+      // length fits in its place: start at the detected size and shrink until the
+      // wrapped lines fit, rather than overflowing onto the badge/signature below.
+      const availH = (p.coverH && p.coverH > 0 ? p.coverH : 0.14) * H
+      let size = Math.max(7, Math.round((p.sizePct || 0.03) * H))
+      let lines = wrapParagraph(value, boxW, size, parRegular, parBold)
+      while (size > 7 && lines.length * size * 1.34 > availH) {
+        size -= 1
+        lines = wrapParagraph(value, boxW, size, parRegular, parBold)
+      }
+      const lineGap = size * 1.34
+      if (p.cover) {
+        const ch = (p.coverH && p.coverH > 0 ? p.coverH * H : size * 4) + 0.8 * size
+        const cw = (p.coverW && p.coverW > 0 ? p.coverW * W : boxW) + 0.6 * size
+        page.drawRectangle({ x: x0 - 0.15 * size, y: topY + 0.3 * size - ch, width: cw, height: ch, color: hexToRgb(p.coverColor || '#000000') })
+      }
+      drawParagraphLines(page, lines, { x: x0, top: topY, size, lineGap, regular: parRegular, bold: parBold, color: hexToRgb(p.color || '#ffffff') })
+      continue
+    }
+
     const font = pickFont(p)
     let size = Math.max(6, Math.round((p.sizePct || 0.04) * H))
     const margin = 0.04 * W

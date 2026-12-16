@@ -66,6 +66,7 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
     const name = findName(real, W)
     if (name) placeholders.push(buildName(name, W, H, raster, hasMontserrat))
 
+    let footerTop = H
     for (const [field, label] of [
       ['certificate_id', ['certificate', 'id']],
       ['course_code', ['course', 'code']],
@@ -73,8 +74,17 @@ export async function detectPlaceholders(pdfBytes: Buffer): Promise<Placeholder[
       ['issue_date', ['issued']],
     ] as [PlaceholderField, string[]][]) {
       const hit = findLabeledValue(real, label)
-      if (hit) placeholders.push(buildFooter(field, hit, W, H, raster, hasMontserrat))
+      if (hit) {
+        placeholders.push(buildFooter(field, hit, W, H, raster, hasMontserrat))
+        footerTop = Math.min(footerTop, hit.centreY - hit.height)
+      }
     }
+
+    // The body paragraph (editable per course): the contiguous block of lines
+    // between the name and the footer. A box lets generation cover the baked
+    // paragraph and draw custom text in its place.
+    const body = findBody(real, name, footerTop, W, H)
+    if (body) placeholders.push(buildBody(body, W, H, raster, hasMontserrat))
 
     return placeholders.length ? placeholders : null
   } catch (err) {
@@ -196,6 +206,80 @@ function buildFooter(field: PlaceholderField, hit: LabeledHit, W: number, H: num
     coverPad: 0,
     coverH: (hit.height * 1.35) / H,
     coverW: hit.hasValue ? (hit.valueXMax - hit.valueXMin) / W : 0,
+  }
+}
+
+interface BodyBox {
+  xMin: number
+  yMin: number
+  xMax: number
+  yMax: number
+  medH: number
+}
+
+/** The body paragraph: the first contiguous block of text lines below the name. */
+function findBody(words: Word[], name: Word | null, footerTop: number, W: number, H: number): BodyBox | null {
+  const nameBottom = name ? name.yMax : H * 0.42
+  const nameH = name ? name.yMax - name.yMin : H * 0.1
+  const cand = words
+    .filter((w) => {
+      const cy = (w.yMin + w.yMax) / 2
+      return w.yMin > nameBottom + 2 && cy < footerTop - 4 && w.xMin > W * 0.14 && w.yMax - w.yMin < nameH * 0.55
+    })
+    .sort((a, b) => a.yMin - b.yMin)
+  if (cand.length < 4) return null
+
+  // Group words into lines by their vertical centre.
+  const lines: Word[][] = []
+  for (const w of cand) {
+    const last = lines[lines.length - 1]
+    const cy = (w.yMin + w.yMax) / 2
+    if (last && Math.abs(cy - (last[0]!.yMin + last[0]!.yMax) / 2) < (w.yMax - w.yMin) * 0.8) last.push(w)
+    else lines.push([w])
+  }
+  const heights = cand.map((w) => w.yMax - w.yMin).sort((a, b) => a - b)
+  const medH = heights[Math.floor(heights.length / 2)]!
+
+  // Keep consecutive lines until a big vertical gap (which separates the
+  // paragraph from the signature / QR block below it).
+  const block: Word[][] = [lines[0]!]
+  for (let i = 1; i < lines.length; i++) {
+    const prevBottom = Math.max(...block[block.length - 1]!.map((w) => w.yMax))
+    const thisTop = Math.min(...lines[i]!.map((w) => w.yMin))
+    if (thisTop - prevBottom < medH * 2.0) block.push(lines[i]!)
+    else break
+  }
+  const flat = block.flat()
+  if (flat.length < 4) return null
+  return {
+    xMin: Math.min(...flat.map((w) => w.xMin)),
+    yMin: Math.min(...flat.map((w) => w.yMin)),
+    xMax: Math.max(...flat.map((w) => w.xMax)),
+    yMax: Math.max(...flat.map((w) => w.yMax)),
+    medH,
+  }
+}
+
+function buildBody(b: BodyBox, W: number, H: number, raster: Raster, hasMontserrat: boolean): Placeholder {
+  const colour = sampleInk(raster, b.xMin, b.yMin, b.xMax, b.yMin + b.medH)
+  const bg = sampleBg(raster, (b.xMin + b.xMax) / 2, (b.yMin + b.yMax) / 2, b.medH)
+  return {
+    field: 'description',
+    xPct: b.xMin / W,
+    yPct: b.yMin / H,
+    sizePct: b.medH / 0.72 / H,
+    align: 'left',
+    color: colour,
+    bold: false,
+    font: hasMontserrat ? 'montserrat' : 'helvetica',
+    fit: false,
+    cover: true,
+    coverColor: bg,
+    coverPad: 0,
+    coverH: (b.yMax - b.yMin) / H + (b.medH * 0.9) / H,
+    coverW: (b.xMax - b.xMin) / W + 0.015,
+    multiline: true,
+    boxW: (b.xMax - b.xMin) / W + 0.01,
   }
 }
 

@@ -132,6 +132,7 @@ interface Row {
   id: string
   certificate_id: string
   holder_name: string
+  description: string | null
   course_code: string
   course_name: string
   issued_on: string | null
@@ -149,7 +150,7 @@ interface Row {
   updated_at: Date
 }
 
-const COLUMNS = `id, certificate_id, holder_name, course_code, course_name, to_char(issued_on, 'YYYY-MM-DD') AS issued_on,
+const COLUMNS = `id, certificate_id, holder_name, description, course_code, course_name, to_char(issued_on, 'YYYY-MM-DD') AS issued_on,
   status, program_type, participant_email, to_char(program_date, 'YYYY-MM-DD') AS program_date, template_id,
   file_status, published, email_status, verify_count, last_verified_at, created_at, updated_at`
 
@@ -780,7 +781,7 @@ const toTemplate = (r: TemplateRow) => ({
 })
 
 const placeholderSchema = z.object({
-  field: z.enum(['name', 'program', 'course_code', 'program_date', 'certificate_id', 'issue_date']),
+  field: z.enum(['name', 'program', 'course_code', 'program_date', 'certificate_id', 'issue_date', 'description']),
   xPct: z.number().min(0).max(1),
   yPct: z.number().min(0).max(1),
   sizePct: z.number().min(0.005).max(0.5),
@@ -794,6 +795,8 @@ const placeholderSchema = z.object({
   coverPad: z.number().min(0).max(0.5).default(0),
   coverH: z.number().min(0).max(0.5).default(0),
   coverW: z.number().min(0).max(1).default(0),
+  multiline: z.boolean().optional(),
+  boxW: z.number().min(0).max(1).optional(),
 })
 
 // --- templates -------------------------------------------------------------
@@ -924,6 +927,9 @@ const SAMPLE_VALUES = {
   program_date: '10 December 2026',
   certificate_id: 'EDW-2026-0001',
   issue_date: '12 December 2026',
+  // Empty so a template preview shows its own baked paragraph; a real description
+  // is drawn only when one is entered at generation time.
+  description: '',
 }
 
 /** Render this template with sample details (and the placements being edited) so the admin can check the layout. Nothing is saved. */
@@ -1027,6 +1033,7 @@ const certValues = (c: Row) => ({
   program_date: c.program_date ? formatNiceDate(c.program_date) : '',
   certificate_id: c.certificate_id,
   issue_date: c.issued_on ? formatNiceDate(c.issued_on) : '',
+  description: c.description ?? '',
 })
 
 function formatNiceDate(iso: string): string {
@@ -1036,7 +1043,7 @@ function formatNiceDate(iso: string): string {
 }
 
 // Fields the current automatic mapping produces from a PDF's text layer.
-const AUTO_FIELDS = new Set<Placeholder['field']>(['name', 'certificate_id', 'course_code'])
+const AUTO_FIELDS = new Set<Placeholder['field']>(['name', 'certificate_id', 'course_code', 'program_date', 'issue_date', 'description'])
 
 /**
  * Do a PDF template's stored placeholders need re-mapping? True when they are
@@ -1238,7 +1245,13 @@ certificatesRouter.post(
 const bulkGenSchema = z.object({
   templateId: z.string().regex(/^[0-9a-f-]{36}$/i).optional(),
   courseName: z.string().trim().min(1, 'Course name is required.').max(160),
-  certificateId: z.string().trim().min(1, 'Certificate ID is required.').max(50),
+  courseCode: z.string().trim().max(40).optional().default(''),
+  // A saved certificate-ID format (preferred — gives sequential IDs) …
+  programType: z.string().trim().toLowerCase().max(40).optional().default(''),
+  // … or a manual base certificate ID, kept as a fallback.
+  certificateId: z.string().trim().max(50).optional().default(''),
+  // The editable body/description drawn over the template's baked paragraph.
+  description: z.string().trim().max(2000).optional().default(''),
   issuedOn: z.string().optional().default(''),
   programDate: z.string().optional().default(''),
   participants: z
@@ -1269,13 +1282,28 @@ certificatesRouter.post(
       res.status(422).json({ error: { message: 'Programme date is required. Use 12-03-2025 or 2025-03-12.', code: 'VALIDATION', errors: { programDate: 'Required.' } } })
       return
     }
-    const base = normaliseId(d.certificateId)
-    if (!ID_RE.test(`${base}-0001`)) {
-      res.status(422).json({ error: { message: 'Certificate ID: letters and numbers only (- / _ allowed).', code: 'VALIDATION', errors: { certificateId: 'Invalid certificate ID.' } } })
-      return
+
+    // Certificate IDs come from a saved format (sequential, +1 each) when a
+    // programme type is chosen, otherwise from a manual base ID.
+    const useFormat = Boolean(d.programType)
+    let base = ''
+    if (useFormat) {
+      if ((await previewCertificateId(d.programType)) === null) {
+        res.status(422).json({ error: { message: 'Certificate ID format not found. Pick one from the list.', code: 'VALIDATION', errors: { programType: 'Unknown format.' } } })
+        return
+      }
+    } else {
+      base = normaliseId(d.certificateId)
+      if (!d.certificateId || !ID_RE.test(`${base}-0001`)) {
+        res.status(422).json({ error: { message: 'Choose a certificate ID format, or enter a valid base certificate ID (letters and numbers, - / _ allowed).', code: 'VALIDATION', errors: { certificateId: 'Choose a format or enter a base ID.' } } })
+        return
+      }
     }
+
     const templateId = d.templateId && /^[0-9a-f-]{36}$/i.test(d.templateId) ? d.templateId : null
     const courseName = d.courseName.trim().replace(/\s+/g, ' ')
+    const courseCode = (d.courseCode || courseName).trim().slice(0, 40)
+    const description = d.description.trim()
 
     // One certificate per distinct name (no duplicates from the same upload).
     const seen = new Set<string>()
@@ -1286,33 +1314,42 @@ certificatesRouter.post(
       return true
     })
 
-    // Unique IDs derived from the entered base, continuing past any that exist.
-    const existing = await query<{ certificate_id: string }>(
-      `SELECT certificate_id FROM certificates WHERE certificate_id LIKE $1`,
-      [base.replace(/[\\%_]/g, (c) => '\\' + c) + '-%']
-    )
-    const used = new Set(existing.map((r) => r.certificate_id))
-    let seq = 1
-    const nextId = () => {
-      let id: string
-      do {
-        id = `${base}-${String(seq).padStart(4, '0')}`
-        seq++
-      } while (used.has(id))
-      used.add(id)
-      return id
+    // One ID per participant: the format's running serial, or base-0001, -0002…
+    let nextId: () => Promise<string | null>
+    if (useFormat) {
+      nextId = () => nextCertificateId(d.programType)
+    } else {
+      const existing = await query<{ certificate_id: string }>(
+        `SELECT certificate_id FROM certificates WHERE certificate_id LIKE $1`,
+        [base.replace(/[\\%_]/g, (c) => '\\' + c) + '-%']
+      )
+      const used = new Set(existing.map((r) => r.certificate_id))
+      let seq = 1
+      nextId = async () => {
+        let id: string
+        do {
+          id = `${base}-${String(seq).padStart(4, '0')}`
+          seq++
+        } while (used.has(id))
+        used.add(id)
+        return id
+      }
     }
 
     let generated = 0
     const errors: string[] = []
     for (const p of people) {
-      const certId = nextId()
+      const certId = await nextId()
+      if (!certId) {
+        errors.push(`${p.name}: couldn't allocate a certificate ID`)
+        continue
+      }
       try {
         const r = await queryOne<Row>(
-          `INSERT INTO certificates (certificate_id, holder_name, participant_email, course_code, course_name, issued_on, program_date, template_id)
-           VALUES ($1, $2, $3, $4, $5, $6::date, $7::date, $8)
+          `INSERT INTO certificates (certificate_id, holder_name, participant_email, description, course_code, course_name, issued_on, program_date, template_id, program_type)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::date, $8::date, $9, $10)
            ON CONFLICT (certificate_id) DO NOTHING RETURNING ${COLUMNS}`,
-          [certId, p.name.trim(), p.email.trim().toLowerCase(), courseName.slice(0, 40), courseName, issued, pdate, templateId]
+          [certId, p.name.trim(), p.email.trim().toLowerCase(), description || null, courseCode, courseName, issued, pdate, templateId, useFormat ? d.programType : null]
         )
         if (!r) {
           errors.push(`${certId}: already exists`)
@@ -1324,7 +1361,7 @@ certificatesRouter.post(
         errors.push(`${p.name}: ${err instanceof Error ? err.message : 'failed'}`)
       }
     }
-    await audit(req, 'generated', null, null, { bulk: true, count: generated, templateId, courseName, base })
+    await audit(req, 'generated', null, null, { bulk: true, count: generated, templateId, courseName, programType: d.programType || null })
     res.json({ data: { generated, total: people.length, duplicatesSkipped: d.participants.length - people.length, errorCount: errors.length, errors: errors.slice(0, 20) } })
   })
 )
